@@ -159,6 +159,14 @@ test('ltl_full_parens', check,
          files(cases / 'Patterns_Uright_uright06.tlsf')])
 
 # Output dialects (--format) and formula transformations.
+test('ltl_syfco64_simplification', python3,
+  args: [files('check_syfco64.py'), exe['tlsf2ltl'], files(cases / 'syfco64.tsv')],
+  timeout: 120)
+test('norm_syfco64_restrictions', check_status,
+  args: ['1', files(cases / 'empty'), files(cases / 'syfco64_norm.stderr'),
+         exe['tlsfnorm'], '--passes', 'nnf,no-release,no-globally',
+         files(cases / 'nnf_m_v12.tlsf')], timeout: 4)
+
 foreach t : [['ltl_format_ltl', 'ltlfmt', ['--format', 'ltl']],
              ['ltl_format_latex', 'latex', ['--format', 'latex']],
              ['ltl_strong_simplify', 's1', ['--strong-simplify']],
