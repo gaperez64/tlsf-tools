@@ -115,6 +115,9 @@ export must reconstruct the simultaneous causal decoder.
 
 Names are in `Tlsf.Rewrites`. `Exact fin f g` requires equal satisfaction at
 every in-range position: finite and infinite words when `fin`, infinite otherwise.
+The operator-restricted passes use `RewriteExact fin f g` on words whose
+finite or infinite semantics match the flag. Weak next of false identifies the
+last position only on finite words.
 High-level expansion and infinite-word Sickert soundness remain unproved.
 
 | Obligation | Theorem statement (implicit type/equality parameters omitted) |
@@ -123,9 +126,11 @@ High-level expansion and infinite-word Sickert soundness remain unproved.
 | Both NNF polarities | `nnf_exact f fin : Exact fin (to_nnf f true fin) f ∧ Exact fin (to_nnf f false fin) (neg f)` |
 | Infinite-mode NNF is unsafe on finite words | `nnf_infinite_mode_finite_failure w` refutes equivalence for `not (X p)` on a one-letter word, reusing `Examples.issue85_negation` |
 | Every local constant/redundancy rule | `simplify_exact f : Exact fin (simplify_weak_local f fin) f` |
-| Every combination of local-rule flags | `apply_local_exact f flags : Exact flags.finite (apply_local f flags) f` |
-| Bottom-up subformula replacement | `rw_pass_exact f flags : Exact flags.finite (rw_pass f flags) f`, using `bottom_up_exact` and `exact_congr` |
-| NNF first, structural stability test, cap 200 | `apply_rewrites_exact f flags : Exact flags.finite (apply_rewrites f flags) f`; `rewrite_loop_exact` proves this for every fuel, even when no fixpoint is reached |
+| Weak until with a false target | `weakUntil_false_right` |
+| Finite endpoint encodings for G, W, R and negated U | `finite_globally_endpoint`, `finite_weakUntil_endpoint`, `finite_release_endpoint`, `finite_neg_until_endpoint` |
+| Every combination of local-rule flags | `apply_local_exact f flags : RewriteExact flags.finite (apply_local f flags) f` |
+| Bottom-up subformula replacement | `rw_pass_exact f flags : RewriteExact flags.finite (rw_pass f flags) f`, using `bottom_up_exact_on` and `exact_congr` |
+| NNF first, structural stability test, cap 200 | `apply_rewrites_exact f flags : RewriteExact flags.finite (apply_rewrites f flags) f`; `rewrite_loop_exact` proves this for every fuel, even when no fixpoint is reached |
 | High-level weak simplifier on core constructors | `pre_weak_exact f : Exact fin (pre_weak f fin) f` |
 | Conjunction of all decomposed parts | `decompose_exact f : Exact fin (conjoin (rewrite_decompose f)) f`; `decompose_has_part` supplies the nonempty-list premise needed for strong next |
 | Finite-safe temporal RULES rows | `route_push_g_in`, `route_push_x_in`, `route_push_strong_x_in`, `or_to_guarded_next_impl`, `or_to_guarded_strong_next_impl`, `or_to_response_impl`, `pre_spine_split_exact` |
@@ -136,12 +141,13 @@ High-level expansion and infinite-word Sickert soundness remain unproved.
 
 | C source in this worktree | Lean correspondence |
 | --- | --- |
-| `src/lib/nnf.c:9–126` | `to_nnf`, `nnf_sat`, `nnf_exact`; weak-next polarity/finite test at lines 83-89 |
-| `src/lib/formula_equal.h:12–50`; `src/lib/rewrite.c:22–157` | Structural `DecidableEq (Formula α)`, `simplify_weak_local`, `simplify_exact`; finite weak-X-false guard at lines 77-82 |
-| `src/lib/rewrite.h:36–62`; `src/lib/rewrite.c:165–221` | `Flags`, ordered `apply_local`, `apply_local_exact` |
-| `src/lib/rewrite.c:224–306` | `bottom_up`, `rw_pass`, `rw_pass_exact`; atom cases bypass local rewriting |
-| `src/lib/rewrite.c:11,308–335` | `RW_FIXPOINT_CAP = 200`, `rewrite_loop`, `apply_rewrites`, `apply_rewrites_exact` |
-| `src/lib/rewrite.c:356–391` | `rewrite_decompose`, `conjoin`, `decompose_sat`, `decompose_exact` |
+| `src/lib/nnf.c:9–126` | `to_nnf`, `nnf_sat`, `nnf_exact` |
+| `src/lib/formula_equal.h:12–50`; `src/lib/rewrite.c:22–158` | Structural `DecidableEq (Formula α)`, `simplify_weak_local`, `simplify_exact`; finite weak-X-false guard at lines 77-82 |
+| `src/lib/rewrite.c:161–221` | `globally_form_exact`, `weakUntil_false_right` and the finite G, W and R endpoint theorems. `weakUntil_self` and `release_self` justify folding equal operands before the diagnostic |
+| `src/lib/rewrite.h:39–63`; `src/lib/rewrite.c:185–261` | `Flags`, ordered `apply_local`, `apply_local_exact` |
+| `src/lib/rewrite.c:273–359` | `bottom_up`, `rw_pass`, `rw_pass_exact`; atom cases bypass local rewriting. `globally_idem` covers the early fold of nested G |
+| `src/lib/rewrite.c:11,362–428` | `RW_FIXPOINT_CAP = 200`, `rewrite_loop`, `apply_rewrites`, `apply_rewrites_exact` for the candidate tree. C checks the surviving operators before returning it |
+| `src/lib/rewrite.c:449–485` | `rewrite_decompose`, `conjoin`, `decompose_sat`, `decompose_exact` |
 | `src/lib/normalize.c:761–854` | `pre_local`, `pre_walk`, `pre_weak`, `pre_weak_exact` on expanded constructors; local indexed reconstruction is covered by NextStrength |
 | `src/lib/normalize.c:628–701` | `NextStrength.indexed`, `weakUnary`, `preIndexedX`; `preIndexedX_lower` and branch equivalences |
 | `src/lib/normalize.c:860–892` | `pre_spine_split`, `pre_spine_split_exact` on the core; local indexed distribution is covered by NextStrength |
@@ -267,7 +273,7 @@ sources move; historical source hashes do not replace this check.
 | `src/lib/env_witness.c:90–188` | Lasso successor and least/greatest fixed points implement `Sat none`; REQUIRE holds at every reachable position, INITIALLY/ASSUMPTIONS at zero; `environment_sat_iff` in `proofs/TlsfProofs/Pruning.lean:11–27` |
 | `src/lib/env_witness.c:190–229`; `src/lib/env_witness.h:6–7` | Only a completed positive witness check returns SATISFIABLE; `envSat_of_word` in `proofs/TlsfProofs/Pruning.lean:29–31` supplies `EnvSat` for `prune_realizable`; incomplete search keeps D |
 | `src/lib/residual.c:243–348` | `Clustered`, `owner`, `clusters_realizable`; union-find gives disjoint output classes; the finite/output-dependent fallback keeps a single game |
-| `src/lib/print_ltlxba.c:214–249`; `src/lib/nnf.c:78–89` | `Sat` for `next` and `strongNext`, `next_neg_dual`, `strong_next_neg_dual` |
+| `src/lib/print_ltlxba.c:214–249`; `src/lib/nnf.c:83–90` | `Sat` for `next` and `strongNext`, `next_neg_dual`, `strong_next_neg_dual` |
 | `src/lib/rewrite.c:77–92`; `src/lib/normalize.c:825–830` | `issue85_weak_next`, `issue85_negation`; finite next must retain its terminal behavior |
 | `src/lib/decompose.c:66–72` | `elim_realizable_inf`, `elim_realizable_fin`, `clusters_realizable` delimit the mathematical basis of exactness |
 

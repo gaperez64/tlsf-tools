@@ -51,7 +51,7 @@ static void usage(const char *prog) {
       "  --no-release                 a R b => b W (a && b)\n"
       "  --no-strong-release          a M b => b U (a && b)\n"
       "  --no-finally                 F a => true U a\n"
-      "  --no-globally                G a => false R a\n"
+      "  --no-globally                eliminate G using available operators\n"
       "  --no-derived                 --no-weak-until --no-finally "
       "--no-globally\n"
       "  --push-globally-in           G(a && b) => G a && G b\n"
@@ -267,7 +267,21 @@ int main(int argc, char *argv[]) {
   if (finite)
     rw_flags |= RW_FINITE | RW_NO_WEAK_UNTIL | RW_NO_STRONG_RELEASE;
 
-  root = apply_rewrites(spec->arena, root, rw_flags);
+  const char *forbidden;
+  root = apply_rewrites_checked(spec->arena, root, rw_flags, &forbidden);
+  if (forbidden) {
+    fprintf(stderr,
+            "tlsf2ltl: cannot eliminate %s on %s traces with%s%s%s%s%s%s\n",
+            forbidden, finite ? "finite" : "infinite",
+            rw_flags & RW_NNF ? " --nnf" : "",
+            rw_flags & RW_NO_RELEASE ? " --no-release" : "",
+            rw_flags & RW_NO_WEAK_UNTIL ? " --no-weak-until" : "",
+            rw_flags & RW_NO_GLOBALLY ? " --no-globally" : "",
+            rw_flags & RW_NO_FINALLY ? " --no-finally" : "",
+            rw_flags & RW_NO_STRONG_RELEASE ? " --no-strong-release" : "");
+    spec_free(spec);
+    return 1;
+  }
   if (!root || arena_failed(spec->arena)) {
     fprintf(stderr, "tlsf2ltl: transform failed (OOM)\n");
     spec_free(spec);

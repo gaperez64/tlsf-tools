@@ -6,14 +6,19 @@ open Formula
 -- The expanded LTL syntax is called Formula in the existing core.
 abbrev Ltl := Formula
 
-def Exact (fin : Bool) (f g : Ltl α) : Prop :=
-  ∀ len, (fin = true ∨ len = none) → ∀ w j, InRange len j →
+def ExactOn (lengths : Option Nat → Prop) (f g : Ltl α) : Prop :=
+  ∀ len, lengths len → ∀ w j, InRange len j →
     (Sat len w f j ↔ Sat len w g j)
 
-theorem Exact.refl (f : Ltl α) : Exact fin f f := fun _ _ _ _ _ => Iff.rfl
-theorem Exact.symm (h : Exact fin f g) : Exact fin g f :=
+abbrev Exact (fin : Bool) (f g : Ltl α) := ExactOn (fun len => fin = true ∨ len = none) f g
+
+-- Endpoint rules require the word kind selected by the caller.
+abbrev RewriteExact (fin : Bool) (f g : Ltl α) := ExactOn (fun len => len.isSome = fin) f g
+
+theorem ExactOn.refl (f : Ltl α) : ExactOn lengths f f := fun _ _ _ _ _ => Iff.rfl
+theorem ExactOn.symm (h : ExactOn lengths f g) : ExactOn lengths g f :=
   fun len hl w j hj => (h len hl w j hj).symm
-theorem Exact.trans (h : Exact fin f g) (h' : Exact fin g k) : Exact fin f k :=
+theorem ExactOn.trans (h : ExactOn lengths f g) (h' : ExactOn lengths g k) : ExactOn lengths f k :=
   fun len hl w j hj => (h len hl w j hj).trans (h' len hl w j hj)
 
 def map_children (tr : Ltl α → Ltl α) : Ltl α → Ltl α
@@ -39,7 +44,7 @@ theorem exact_congr (f : Ltl α) (tr : Ltl α → Ltl α)
       | .neg a | .next a | .strongNext a | .eventually a | .globally a => [a]
       | .conj a b | .disj a b | .impl a b | .equiv a b | .until a b
       | .release a b | .weakUntil a b | .strongRelease a b => [a,b]
-      | _ => []) → Exact fin c (tr c)) : Exact fin f (map_children tr f) := by
+      | _ => []) → ExactOn lengths c (tr c)) : ExactOn lengths f (map_children tr f) := by
   intro len hl w j hj
   have hc : ∀ c, c ∈ (match f with
       | .neg a | .next a | .strongNext a | .eventually a | .globally a => [a]
@@ -144,7 +149,7 @@ theorem context_exact (c : Context α) (h : Exact fin f g) :
   apply bind_exact
   intro a; cases a with
   | none => exact h
-  | some a => exact Exact.refl _
+  | some a => exact ExactOn.refl _
 
 theorem not_until_dual {p q : Nat → Prop} :
     (¬UntilAt len j (fun k => ¬p k) (fun k => ¬q k)) ↔
@@ -437,7 +442,8 @@ theorem weakUntil_false_left (hj : InRange len j) :
   rw [hu]
   simpa only [and_false] using or_iff_left hg
 
-def simplify_weak_local [DecidableEq α] (f : Ltl α) (finite : Bool) : Ltl α :=
+def simplify_weak_local [DecidableEq α] (f : Ltl α) (finite : Bool)
+    (noFinally noGlobally : Bool := false) : Ltl α :=
   match f with
   | .neg a => if a = .tt then .ff else if a = .ff then .tt else
       match a with | .neg b => b | _ => f
@@ -457,17 +463,18 @@ def simplify_weak_local [DecidableEq α] (f : Ltl α) (finite : Bool) : Ltl α :
   | .globally a => if a = .tt then .tt else if a = .ff then .ff else
       match a with | .globally _ => a | _ => f
   | .until a b => if b = .tt then .tt else if b = .ff then .ff else
-      if a = .ff then b else if a = .tt then .eventually b else f
+      if a = .ff then b else if !noFinally ∧ a = .tt then .eventually b else f
   | .release a b => if b = .ff then .ff else if b = .tt then .tt else
-      if a = .ff then .globally b else if a = .tt then b else f
+      if !noGlobally ∧ a = .ff then .globally b else if a = .tt then b else f
   | .weakUntil a b => if a = .tt then .tt else if b = .tt then .tt else
-      if a = .ff then b else if b = .ff then .globally a else f
+      if a = .ff then b else if !noGlobally ∧ b = .ff then .globally a else f
   | .strongRelease a b => if b = .ff then .ff else if a = .ff then .ff else
-      if b = .tt then .eventually a else if a = .tt then b else f
+      if b = .tt then (if noFinally then .until .tt a else .eventually a)
+      else if a = .tt then b else f
   | _ => f
 
-theorem simplify_exact [DecidableEq α] (f : Ltl α) :
-    Exact fin (simplify_weak_local f fin) f := by
+theorem simplify_restricted_exact [DecidableEq α] (f : Ltl α) {noFinally noGlobally : Bool} :
+    Exact fin (simplify_weak_local f fin noFinally noGlobally) f := by
   classical
   intro len hl w j hj
   cases f with
@@ -514,9 +521,13 @@ theorem simplify_exact [DecidableEq α] (f : Ltl α) :
   | strongRelease a b =>
     simp only [simplify_weak_local]
     repeat (any_goals split)
+    all_goals try rw [until_true_left hj]
     all_goals simp_all only [Sat, UntilAt, AllFuture]
     all_goals simp_all
     all_goals grind [range_down]
+
+theorem simplify_exact [DecidableEq α] (f : Ltl α) :
+    Exact fin (simplify_weak_local f fin) f := simplify_restricted_exact f
 
 structure Flags where
   nnf : Bool := false
@@ -535,12 +546,129 @@ structure Flags where
   finite : Bool := false
   deriving DecidableEq
 
+theorem weakUntil_false_right (hj : InRange len j) :
+    Sat len w (weakUntil a ff) j ↔ Sat len w (globally a) j := by
+  simp [Sat, hj, UntilAt]
+
+theorem finite_globally_endpoint (hj : InRange (some n) j) :
+    Sat (some n) w (globally a) j ↔
+      Sat (some n) w («until» a (conj (next ff) a)) j := by
+  change j < n at hj
+  simp only [Sat, InRange, and_false, or_false, hj, true_and, UntilAt, AllFuture]
+  constructor
+  · intro h
+    have hk : n - 1 < n := by omega
+    exact ⟨n - 1, by omega, hk, ⟨hk, ⟨hk, by omega⟩, h _ (by omega) hk⟩,
+      fun i hi hik => h i hi (by omega)⟩
+  · rintro ⟨k, _, hk, ⟨_, ⟨_, hend⟩, ha⟩, hp⟩ i hi hin
+    change i < n at hin
+    by_cases h : i = k
+    · simpa [h] using ha
+    · exact hp i hi (by omega)
+
+theorem finite_weakUntil_endpoint (hj : InRange (some n) j) :
+    Sat (some n) w (weakUntil a b) j ↔
+      Sat (some n) w («until» a (disj b (conj (next ff) a))) j := by
+  have hg := finite_globally_endpoint (w := w) (a := a) hj
+  simp only [Sat, hj, true_and] at hg ⊢
+  rw [hg]
+  unfold UntilAt
+  constructor
+  · rintro (⟨k, hjk, hk, hb, hp⟩ | ⟨k, hjk, hk, he, hp⟩)
+    · exact ⟨k, hjk, hk, ⟨hk, Or.inl hb⟩, hp⟩
+    · exact ⟨k, hjk, hk, ⟨hk, Or.inr he⟩, hp⟩
+  · rintro ⟨k, hjk, hk, ⟨_, hb | he⟩, hp⟩
+    · exact Or.inl ⟨k, hjk, hk, hb, hp⟩
+    · exact Or.inr ⟨k, hjk, hk, he, hp⟩
+
+theorem finite_release_endpoint (hj : InRange (some n) j) :
+    Sat (some n) w (release a b) j ↔
+      Sat (some n) w («until» b (conj b (disj (next ff) a))) j := by
+  rw [release_eq hj, finite_weakUntil_endpoint hj]
+  apply and_congr_right
+  intro _
+  apply until_congr (fun _ _ _ => Iff.rfl)
+  intro k _ hk
+  simp only [Sat, hk, true_and]
+  grind
+
+theorem finite_neg_until_endpoint (hj : InRange (some n) j) :
+    Sat (some n) w (neg («until» a b)) j ↔
+      Sat (some n) w («until» (neg b) (conj (neg b) (disj (next ff) (neg a)))) j := by
+  rw [← finite_release_endpoint hj]
+  simp only [Sat, hj, true_and]
+  apply not_congr
+  exact until_congr (fun _ _ hk => by simp [hk]) (fun _ _ hk => by simp [hk])
+
+private def globally_form (a : Ltl α) (flags : Flags) : Ltl α :=
+  if !flags.noGlobally then .globally a
+  else if !flags.noRelease then .release .ff a
+  else if !flags.noWeakUntil then .weakUntil a .ff
+  else if flags.finite then .until a (.conj (.next .ff) a)
+  else if flags.noFinally then .neg (.until .tt (.neg a))
+  else .neg (.eventually (.neg a))
+
+private theorem globally_form_exact (a : Ltl α) (flags : Flags) :
+    RewriteExact flags.finite (globally_form a flags) (globally a) := by
+  intro len hl w j hj
+  unfold globally_form
+  split
+  · rfl
+  split
+  · exact release_false_left hj
+  split
+  · exact weakUntil_false_right hj
+  split
+  · cases len with
+    | none => simp_all
+    | some n => exact (finite_globally_endpoint hj).symm
+  split
+  · change (InRange len j ∧ ¬Sat len w («until» tt (neg a)) j) ↔ _
+    rw [until_true_left hj]
+    simp [Sat, hj, AllFuture]
+  · simp [Sat, hj, AllFuture]
+
+private theorem untilAt_self (p : Nat → Prop) (hj : InRange len j) :
+    UntilAt len j p p ↔ p j := by
+  constructor
+  · rintro ⟨k, hjk, _, hp, h⟩
+    by_cases he : j = k
+    · simpa [he] using hp
+    · exact h j (Nat.le_refl _) (by omega)
+  · intro hp
+    exact ⟨j, Nat.le_refl _, hj, hp, fun _ _ _ => by omega⟩
+
+theorem weakUntil_self (hj : InRange len j) :
+    Sat len w (weakUntil a a) j ↔ Sat len w a j := by
+  simp only [Sat, hj, true_and, untilAt_self _ hj]
+  exact or_iff_left_of_imp (fun h => h j (Nat.le_refl _) hj)
+
+theorem release_self (hj : InRange len j) :
+    Sat len w (release a a) j ↔ Sat len w a j := by
+  simp [Sat, hj, untilAt_self _ hj]
+
+private def lacks_safety_dual (flags : Flags) :=
+  !flags.finite && flags.nnf && flags.noGlobally && flags.noRelease && flags.noWeakUntil
+
 def apply_local [DecidableEq α] (f : Ltl α) (flags : Flags) : Ltl α :=
   match f, flags.noWeakUntil with
-  | .weakUntil a b, true => .disj (.until a b) (.globally a)
+  | .weakUntil a b, true =>
+    if lacks_safety_dual flags then
+      if a = b then a else simplify_weak_local f flags.finite flags.noFinally flags.noGlobally
+    else if flags.finite && flags.noGlobally && flags.noRelease then
+      .until a (.disj b (.conj (.next .ff) a))
+    else .disj (.until a b) (globally_form a flags)
   | _, _ =>
     match f, flags.noRelease with
-    | .release a b, true => .weakUntil b (.conj a b)
+    | .release a b, true =>
+      if !flags.noWeakUntil then .weakUntil b (.conj a b)
+      else if !flags.noGlobally then
+        if flags.simplifyWeak ∧ a = .ff then .globally b
+        else .disj (.until b (.conj a b)) (.globally b)
+      else if flags.finite then .until b (.conj b (.disj (.next .ff) a))
+      else if flags.nnf then
+        if a = b then a else simplify_weak_local f flags.finite flags.noFinally flags.noGlobally
+      else .neg (.until (.neg a) (.neg b))
     | _, _ =>
       match f, flags.noStrongRelease with
       | .strongRelease a b, true => .until b (.conj a b)
@@ -549,7 +677,9 @@ def apply_local [DecidableEq α] (f : Ltl α) (flags : Flags) : Ltl α :=
         | .eventually a, true => .until .tt a
         | _, _ =>
           match f, flags.noGlobally with
-          | .globally a, true => .release .ff a
+          | .globally a, true =>
+            if lacks_safety_dual flags then simplify_weak_local f flags.finite flags.noFinally flags.noGlobally
+            else globally_form a flags
           | _, _ =>
             match f, flags.pushGIn with
             | .globally (.conj a b), true => .conj (.globally a) (.globally b)
@@ -563,10 +693,10 @@ def apply_local [DecidableEq α] (f : Ltl α) (flags : Flags) : Ltl α :=
                   match f, flags.pushXIn with
                   | .next (.disj a b), true => .disj (.next a) (.next b)
                   | _, _ =>
-                    match f, flags.pullGOut with
+                    match f, flags.pullGOut && !flags.noGlobally with
                     | .conj (.globally a) (.globally b), true => .globally (.conj a b)
                     | _, _ =>
-                      match f, flags.pullFOut with
+                      match f, flags.pullFOut && !flags.noFinally with
                       | .disj (.eventually a) (.eventually b), true => .eventually (.disj a b)
                       | _, _ =>
                         match f, flags.pullXOut with
@@ -575,24 +705,47 @@ def apply_local [DecidableEq α] (f : Ltl α) (flags : Flags) : Ltl α :=
                           match f, flags.pullXOut with
                           | .disj (.next a) (.next b), true => .next (.disj a b)
                           | _, _ =>
-                            if flags.simplifyWeak then simplify_weak_local f flags.finite else f
+                            if flags.simplifyWeak then simplify_weak_local f flags.finite flags.noFinally flags.noGlobally else f
 
 theorem weakUntil_eq (hj : InRange len j) :
     Sat len w (weakUntil a b) j ↔
       Sat len w (disj («until» a b) (globally a)) j := by simp [Sat, hj]
 
 theorem apply_local_exact [DecidableEq α] (f : Ltl α) (flags : Flags) :
-    Exact flags.finite (apply_local f flags) f := by
+    RewriteExact flags.finite (apply_local f flags) f := by
   intro len hl w j hj
+  have hm : flags.finite = true ∨ len = none := by cases len <;> simp_all
   unfold apply_local
   split
-  · try simp_all only
-    exact (weakUntil_eq hj).symm
-  · 
+  · split
+    · split
+      · next h => subst_vars; exact (weakUntil_self hj).symm
+      · exact simplify_restricted_exact _ len hm w j hj
     split
-    · try simp_all only
-      exact (release_eq hj).symm
-    · 
+    · cases len with
+      | none => simp_all
+      | some n => exact (finite_weakUntil_endpoint hj).symm
+    · rw [weakUntil_eq hj]
+      exact and_congr Iff.rfl (or_congr Iff.rfl (globally_form_exact _ flags len hl w j hj))
+  · split
+    · split
+      · exact (release_eq hj).symm
+      split
+      · split
+        · next h => rw [h.2, release_false_left hj]
+        · rw [release_eq hj, weakUntil_eq hj]
+      split
+      · cases len with
+        | none => simp_all
+        | some n => exact (finite_release_endpoint hj).symm
+      split
+      · split
+        · next h => subst_vars; exact (release_self hj).symm
+        · exact simplify_restricted_exact _ len hm w j hj
+      · simp only [Sat, hj, true_and]
+        apply not_congr
+        exact until_congr (fun _ _ hk => by simp [hk]) (fun _ _ hk => by simp [hk])
+    ·
       split
       · try simp_all only
         exact (strongRelease_eq hj).symm
@@ -603,7 +756,9 @@ theorem apply_local_exact [DecidableEq α] (f : Ltl α) (flags : Flags) :
         · 
           split
           · try simp_all only
-            exact release_false_left hj
+            split
+            · exact simplify_restricted_exact _ len hm w j hj
+            · exact globally_form_exact _ flags len hl w j hj
           · 
             split
             · try simp_all only
@@ -638,7 +793,7 @@ theorem apply_local_exact [DecidableEq α] (f : Ltl α) (flags : Flags) :
                             exact push_x_or hj
                           · 
                             split
-                            · exact simplify_exact _ len hl w j hj
+                            · exact simplify_restricted_exact _ len hm w j hj
                             · exact Iff.rfl
 
 -- Atoms return immediately in the C traversal.
@@ -660,13 +815,13 @@ def bottom_up (tr : Ltl α → Ltl α) : Ltl α → Ltl α
   | .weakUntil a b => tr (.weakUntil (bottom_up tr a) (bottom_up tr b))
   | .strongRelease a b => tr (.strongRelease (bottom_up tr a) (bottom_up tr b))
 
-theorem bottom_up_exact (tr : Ltl α → Ltl α) (h : ∀ a, Exact fin (tr a) a)
-    (f : Ltl α) : Exact fin (bottom_up tr f) f := by
+theorem bottom_up_exact_on (tr : Ltl α → Ltl α) (h : ∀ a, ExactOn lengths (tr a) a)
+    (f : Ltl α) : ExactOn lengths (bottom_up tr f) f := by
   induction f with
-  | tt | ff | ap _ => exact Exact.refl _
+  | tt | ff | ap _ => exact ExactOn.refl _
   | neg a ih | next a ih | strongNext a ih | eventually a ih | globally a ih =>
     apply (h _).trans
-    apply Exact.symm
+    apply ExactOn.symm
     apply exact_congr
     intro c hc
     simp only [List.mem_cons, List.not_mem_nil, or_false] at hc
@@ -674,7 +829,7 @@ theorem bottom_up_exact (tr : Ltl α → Ltl α) (h : ∀ a, Exact fin (tr a) a)
   | conj a b iha ihb | disj a b iha ihb | impl a b iha ihb | equiv a b iha ihb
   | «until» a b iha ihb | release a b iha ihb | weakUntil a b iha ihb | strongRelease a b iha ihb =>
     apply (h _).trans
-    apply Exact.symm
+    apply ExactOn.symm
     apply exact_congr
     intro c hc
     simp only [List.mem_cons, List.not_mem_nil, or_false] at hc
@@ -682,12 +837,29 @@ theorem bottom_up_exact (tr : Ltl α → Ltl α) (h : ∀ a, Exact fin (tr a) a)
     · exact iha.symm
     · exact ihb.symm
 
+theorem bottom_up_exact (tr : Ltl α → Ltl α) (h : ∀ a, Exact fin (tr a) a)
+    (f : Ltl α) : Exact fin (bottom_up tr f) f := bottom_up_exact_on tr h f
+
+-- C skips the outer G on descent, fusing this collapse with the rewrite walk.
+private def collapse_globally : Ltl α → Ltl α
+  | .globally (.globally a) => .globally a
+  | f => f
+
 def rw_pass [DecidableEq α] (f : Ltl α) (flags : Flags) : Ltl α :=
-  bottom_up (fun a => apply_local a flags) f
+  let root := if flags.simplifyWeak && flags.noGlobally then bottom_up collapse_globally f else f
+  bottom_up (fun a => apply_local a flags) root
 
 theorem rw_pass_exact [DecidableEq α] (f : Ltl α) (flags : Flags) :
-    Exact flags.finite (rw_pass f flags) f :=
-  bottom_up_exact _ (fun a => apply_local_exact a flags) f
+    RewriteExact flags.finite (rw_pass f flags) f := by
+  apply (bottom_up_exact_on _ (fun a => apply_local_exact a flags) _).trans
+  split
+  · apply bottom_up_exact_on
+    intro a len _ w j hj
+    unfold collapse_globally
+    split
+    · exact (globally_idem hj).symm
+    · rfl
+  · exact ExactOn.refl _
 
 def RW_FIXPOINT_CAP : Nat := 200
 
@@ -708,9 +880,9 @@ def apply_rewrites [DecidableEq α] (f : Ltl α) (flags : Flags) : Ltl α :=
     if !flags.has_local then root else rewrite_loop RW_FIXPOINT_CAP root flags
 
 theorem rewrite_loop_exact [DecidableEq α] (fuel : Nat) (f : Ltl α) (flags : Flags) :
-    Exact flags.finite (rewrite_loop fuel f flags) f := by
+    RewriteExact flags.finite (rewrite_loop fuel f flags) f := by
   induction fuel generalizing f with
-  | zero => exact Exact.refl _
+  | zero => exact ExactOn.refl _
   | succ fuel ih =>
     simp only [rewrite_loop]
     split
@@ -718,13 +890,16 @@ theorem rewrite_loop_exact [DecidableEq α] (fuel : Nat) (f : Ltl α) (flags : F
     · exact (ih _).trans (rw_pass_exact f flags)
 
 theorem apply_rewrites_exact [DecidableEq α] (f : Ltl α) (flags : Flags) :
-    Exact flags.finite (apply_rewrites f flags) f := by
+    RewriteExact flags.finite (apply_rewrites f flags) f := by
   by_cases hf : flags = {}
-  · simp only [apply_rewrites, hf, ↓reduceIte]; exact Exact.refl _
-  · have hn : Exact flags.finite (if flags.nnf then to_nnf f true flags.finite else f) f := by
+  · simp only [apply_rewrites, hf, ↓reduceIte]; exact ExactOn.refl _
+  · have hn : RewriteExact flags.finite (if flags.nnf then to_nnf f true flags.finite else f) f := by
       split
-      · exact (nnf_exact f flags.finite).1
-      · exact Exact.refl _
+      · intro len hl w j hj
+        change len.isSome = flags.finite at hl
+        apply (nnf_exact f flags.finite).1 len _ w j hj
+        cases len <;> simp_all
+      · exact ExactOn.refl _
     cases hc : flags.has_local with
     | false => simpa [apply_rewrites, hf, hc] using hn
     | true => simpa [apply_rewrites, hf, hc] using
@@ -791,10 +966,10 @@ theorem pre_local_exact [DecidableEq α] (f : Ltl α) : Exact fin (pre_local f f
 theorem pre_walk_exact (tr : Ltl α → Ltl α) (h : ∀ a, Exact fin (tr a) a)
     (f : Ltl α) : Exact fin (pre_walk tr f) f := by
   induction f with
-  | tt | ff | ap _ | strongNext a _ => exact Exact.refl _
+  | tt | ff | ap _ | strongNext a _ => exact ExactOn.refl _
   | neg a ih | next a ih | eventually a ih | globally a ih =>
     apply (h _).trans
-    apply Exact.symm
+    apply ExactOn.symm
     apply exact_congr
     intro c hc
     simp only [List.mem_cons, List.not_mem_nil, or_false] at hc
@@ -802,7 +977,7 @@ theorem pre_walk_exact (tr : Ltl α → Ltl α) (h : ∀ a, Exact fin (tr a) a)
   | conj a b iha ihb | disj a b iha ihb | impl a b iha ihb | equiv a b iha ihb
   | «until» a b iha ihb | release a b iha ihb | weakUntil a b iha ihb | strongRelease a b iha ihb =>
     apply (h _).trans
-    apply Exact.symm
+    apply ExactOn.symm
     apply exact_congr
     intro c hc
     simp only [List.mem_cons, List.not_mem_nil, or_false] at hc
@@ -944,7 +1119,7 @@ theorem pre_xn_flatten (m n : Nat) (a : Ltl α) :
 theorem pre_xn_bool_distribute (n : Nat) (a b : Ltl α) :
     Exact fin (next_power n (conj a b)) (conj (next_power n a) (next_power n b)) := by
   induction n with
-  | zero => exact Exact.refl _
+  | zero => exact ExactOn.refl _
   | succ n ih =>
     intro len hl w j hj
     have hnext : Sat len w (next (next_power n (conj a b))) j ↔
