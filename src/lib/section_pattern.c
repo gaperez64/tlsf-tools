@@ -43,7 +43,7 @@ bool section_pattern_add_classified(SectionPatternView *v, Role role,
                        semantics_is_finite(v->spec->info.semantics));
     if (!nnf)
       return false;
-    cls = classify_formula(nnf);
+    cls = classify_formula(v->arena, nnf);
   }
   return section_pattern_add(v, role, formula, cls);
 }
@@ -181,8 +181,8 @@ Node *section_pattern_to_ltl(const SectionPatternView *v, bool want_safety,
       !section_pattern_conj(v, TLSF_ROLE_REQUIRE, &req_raw) ||
       !section_pattern_conj(v, TLSF_ROLE_ASSUME, &a_live) ||
       !section_pattern_conj(v, TLSF_ROLE_PRESET, &s_pre) ||
-      !conj_entries(v, TLSF_ROLE_GUARANTEE, true, want_safety, want_liveness,
-                    &g_gua) ||
+      !conj_entries(v, TLSF_ROLE_GUARANTEE, !(want_safety && want_liveness),
+                    want_safety, want_liveness, &g_gua) ||
       (want_safety && !section_pattern_conj(v, TLSF_ROLE_ASSERT, &assert_raw)))
     return nullptr;
   Node *e_req = g_conj(a, req_raw);

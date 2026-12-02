@@ -282,7 +282,7 @@ static void measure_residual(TlsfSpec *spec, ConstraintCover *cov,
       m->largest_residual_cluster_outputs = outs;
     Node *nf = to_nnf(spec->arena, root, true,
                       semantics_is_finite(spec->info.semantics));
-    if (nf && classify_formula(nf) == FCLASS_LIVENESS)
+    if (nf && classify_formula(spec->arena, nf) == FCLASS_LIVENESS)
       m->residual_liveness_clusters++;
     Node *sn = apply_rewrites(
         spec->arena, root,

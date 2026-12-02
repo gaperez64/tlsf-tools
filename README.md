@@ -128,11 +128,16 @@ Mealy→Moore delays outputs. Under finite-word semantics, target adaptation is
 unsupported: `SEMANTICS` and `TARGET` must agree. The adapting CLIs and
 decomposition API reject mismatches; `tlsf_convert` refuses all finite semantics.
 
-Output defaults to `ltlxba`, with precedence
-`! X F G` > `U R W` > `&&` > `||` > `-> <->`. Use `--parenthesize` for the
-full tree or `--format ltl|latex` for other spellings. Plain LTL preserves
-identifier case, `@`, and apostrophes; `ltlxba` rejects unrepresentable names.
+Output defaults to `ltlxba`. Use `--parenthesize` when feeding the output to
+another parser. Select `--format ltl|latex` for other spellings. Plain LTL
+preserves identifier case, `@`, and apostrophes. The `ltlxba` format rejects
+unrepresentable names.
 Finite output uses `ltlxba-fin` and prints strong next as `X[!]`.
+
+On infinite traces, if G, R or W survives rewriting with NNF and all three
+operators excluded, the diagnostic names the surviving operator. For example,
+`(G x) || true` reports G with explicit exclusions alone. Adding
+`--weak-simplify` folds it to `true`.
 
 ## Library API
 

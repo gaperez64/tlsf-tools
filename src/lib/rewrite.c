@@ -1,6 +1,6 @@
 #include "rewrite.h"
 
-#include "formula_equal.h"
+#include "arena_budget.h"
 #include "nnf.h"
 
 #include <assert.h>
@@ -13,52 +13,61 @@
 static bool is_true(const Node *n) { return n->kind == NODE_TRUE; }
 static bool is_false(const Node *n) { return n->kind == NODE_FALSE; }
 
+static const struct {
+  unsigned flag;
+  const char *name;
+} operators[NODE_KIND_COUNT] = {
+    [NODE_G] = {RW_NO_GLOBALLY, "G"},       [NODE_F] = {RW_NO_FINALLY, "F"},
+    [NODE_R] = {RW_NO_RELEASE, "R"},        [NODE_W] = {RW_NO_WEAK_UNTIL, "W"},
+    [NODE_M] = {RW_NO_STRONG_RELEASE, "M"},
+};
+
 // ---------------------------------------------------------------------------
 // Weak simplification (syfco -s0): constant folding and redundancy removal.
 // Children are already simplified (this is applied bottom-up).  Every rule is
 // equivalence-preserving.
 // ---------------------------------------------------------------------------
 
-static Node *simplify_weak_local(Arena *a, Node *n, unsigned flags) {
+static Node *simplify_weak_local(NodePool *p, Node *n, unsigned flags) {
   switch (n->kind) {
   case NODE_NOT:
     if (is_true(n->arg))
-      return node_false(a);
+      return make_const(p, false);
     if (is_false(n->arg))
-      return node_true(a);
+      return make_const(p, true);
     if (n->arg->kind == NODE_NOT)
       return n->arg->arg; // !!x = x
     return n;
 
   case NODE_AND:
     if (is_false(n->lhs) || is_false(n->rhs))
-      return node_false(a);
+      return make_const(p, false);
     if (is_true(n->lhs))
       return n->rhs;
     if (is_true(n->rhs))
       return n->lhs;
-    if (formula_equal(n->lhs, n->rhs, false))
+    if (syntax_root(p, n->lhs) == syntax_root(p, n->rhs))
       return n->lhs;
     return n;
 
   case NODE_OR:
     if (is_true(n->lhs) || is_true(n->rhs))
-      return node_true(a);
+      return make_const(p, true);
     if (is_false(n->lhs))
       return n->rhs;
     if (is_false(n->rhs))
       return n->lhs;
-    if (formula_equal(n->lhs, n->rhs, false))
+    if (syntax_root(p, n->lhs) == syntax_root(p, n->rhs))
       return n->lhs;
     return n;
 
   case NODE_IMPL:
     if (is_false(n->lhs) || is_true(n->rhs))
-      return node_true(a);
+      return make_const(p, true);
     if (is_true(n->lhs))
       return n->rhs;
     if (is_false(n->rhs))
-      return node_not(a, n->lhs);
+      return make_unary(p, NODE_NOT, n->lhs);
     return n;
 
   case NODE_EQUIV:
@@ -67,87 +76,88 @@ static Node *simplify_weak_local(Arena *a, Node *n, unsigned flags) {
     if (is_true(n->rhs))
       return n->lhs;
     if (is_false(n->lhs))
-      return node_not(a, n->rhs);
+      return make_unary(p, NODE_NOT, n->rhs);
     if (is_false(n->rhs))
-      return node_not(a, n->lhs);
-    if (formula_equal(n->lhs, n->rhs, false))
-      return node_true(a);
+      return make_unary(p, NODE_NOT, n->lhs);
+    if (syntax_root(p, n->lhs) == syntax_root(p, n->rhs))
+      return make_const(p, true);
     return n;
 
   case NODE_X:
     if (is_true(n->arg))
-      return node_true(a);
+      return make_const(p, true);
     // Weak next is true at the end of a finite word, even for false.
     if (!(flags & RW_FINITE) && is_false(n->arg))
-      return node_false(a);
+      return make_const(p, false);
     return n;
 
   case NODE_X_STRONG:
     // X[!] false = false; X[!] true is NOT true on finite words (the last
     // position has no successor), so it is left as is.
     if (is_false(n->arg))
-      return node_false(a);
+      return make_const(p, false);
     return n;
 
   case NODE_F:
     if (is_true(n->arg))
-      return node_true(a);
+      return make_const(p, true);
     if (is_false(n->arg))
-      return node_false(a);
+      return make_const(p, false);
     if (n->arg->kind == NODE_F)
       return n->arg; // F F x = F x
     return n;
 
   case NODE_G:
     if (is_true(n->arg))
-      return node_true(a);
+      return make_const(p, true);
     if (is_false(n->arg))
-      return node_false(a);
+      return make_const(p, false);
     if (n->arg->kind == NODE_G)
       return n->arg; // G G x = G x
     return n;
 
   case NODE_U: // a U b
     if (is_true(n->rhs))
-      return node_true(a);
+      return make_const(p, true);
     if (is_false(n->rhs))
-      return node_false(a);
+      return make_const(p, false);
     if (is_false(n->lhs))
       return n->rhs; // false U b = b
     if (!(flags & RW_NO_FINALLY) && is_true(n->lhs))
-      return node_f(a, n->rhs); // true U b = F b
+      return make_unary(p, NODE_F, n->rhs); // true U b = F b
     return n;
 
   case NODE_R: // a R b
     if (is_false(n->rhs))
-      return node_false(a);
+      return make_const(p, false);
     if (is_true(n->rhs))
-      return node_true(a);
+      return make_const(p, true);
     if (!(flags & RW_NO_GLOBALLY) && is_false(n->lhs))
-      return node_g(a, n->rhs); // false R b = G b
+      return make_unary(p, NODE_G, n->rhs); // false R b = G b
     if (is_true(n->lhs))
       return n->rhs; // true R b = b
     return n;
 
   case NODE_W: // a W b
     if (is_true(n->lhs))
-      return node_true(a); // true W b = true
+      return make_const(p, true); // true W b = true
     if (is_true(n->rhs))
-      return node_true(a);
+      return make_const(p, true);
     if (is_false(n->lhs))
       return n->rhs; // false W b = b
     if (!(flags & RW_NO_GLOBALLY) && is_false(n->rhs))
-      return node_g(a, n->lhs); // a W false = G a
+      return make_unary(p, NODE_G, n->lhs); // a W false = G a
     return n;
 
   case NODE_M: // a M b (strong release)
     if (is_false(n->rhs))
-      return node_false(a); // a M false = false
+      return make_const(p, false); // a M false = false
     if (is_false(n->lhs))
-      return node_false(a); // false M b = false
+      return make_const(p, false); // false M b = false
     if (is_true(n->rhs))
-      return (flags & RW_NO_FINALLY) ? node_u(a, node_true(a), n->lhs)
-                                     : node_f(a, n->lhs); // a M true = F a
+      return (flags & RW_NO_FINALLY)
+                 ? make_binary(p, NODE_U, make_const(p, true), n->lhs)
+                 : make_unary(p, NODE_F, n->lhs); // a M true = F a
     if (is_true(n->lhs))
       return n->rhs; // true M b = b
     return n;
@@ -158,7 +168,9 @@ static Node *simplify_weak_local(Arena *a, Node *n, unsigned flags) {
 }
 
 // A finite weak next of false holds exactly at the last position.
-static Node *last_position(Arena *a) { return node_x(a, node_false(a)); }
+static Node *last_position(NodePool *p) {
+  return make_unary(p, NODE_X, make_const(p, false));
+}
 
 // The infinite NNF fragment without G, R and W has no general safety dual.
 // Leave such roots in place until enclosing Boolean folds and the final check.
@@ -167,229 +179,201 @@ static bool lacks_safety_dual(unsigned flags) {
   return !(flags & RW_FINITE) && (flags & needed) == needed;
 }
 
-static Node *globally_form(Arena *a, Node *arg, unsigned flags) {
-  if (!(flags & RW_NO_GLOBALLY))
-    return node_g(a, arg);
-  if (!(flags & RW_NO_RELEASE))
-    return node_r(a, node_false(a), arg);
-  if (!(flags & RW_NO_WEAK_UNTIL))
-    return node_w(a, arg, node_false(a));
-  if (flags & RW_FINITE)
-    return node_u(a, arg, node_and(a, last_position(a), arg));
-  assert(!(flags & RW_NNF));
-  Node *neg = node_not(a, arg);
-  return node_not(a, (flags & RW_NO_FINALLY) ? node_u(a, node_true(a), neg)
-                                             : node_f(a, neg));
+// Follow only the same Boolean connective, including either association.
+static bool find_operand(NodePool *p, Node *tree, Node *operand, NodeKind kind,
+                         NodeMemo *seen) {
+  if (syntax_root(p, tree) == syntax_root(p, operand))
+    return true;
+  if (tree->kind != kind || node_memo_get(seen, (uintptr_t)tree) ||
+      arena_failed(p->arena))
+    return false;
+  node_memo_put(p->arena, seen, (uintptr_t)tree, 1);
+  return find_operand(p, tree->lhs, operand, kind, seen) ||
+         find_operand(p, tree->rhs, operand, kind, seen);
 }
 
-static Node *apply_local(Arena *a, Node *n, unsigned flags) {
+static bool has_operand(NodePool *p, Node *tree, Node *operand, NodeKind kind) {
+  NodeMemo seen = {0};
+  bool found = find_operand(p, tree, operand, kind, &seen);
+  node_memo_free(&seen);
+  return found;
+}
+
+static Node *globally_form(NodePool *p, Node *arg, unsigned flags) {
+  if (!(flags & RW_NO_GLOBALLY))
+    return make_unary(p, NODE_G, arg);
+  if (!(flags & RW_NO_RELEASE))
+    return make_binary(p, NODE_R, make_const(p, false), arg);
+  if (!(flags & RW_NO_WEAK_UNTIL))
+    return make_binary(p, NODE_W, arg, make_const(p, false));
+  if (flags & RW_FINITE)
+    return make_binary(p, NODE_U, arg,
+                       make_binary(p, NODE_AND, last_position(p), arg));
+  assert(!(flags & RW_NNF));
+  Node *neg = make_unary(p, NODE_NOT, arg);
+  return make_unary(p, NODE_NOT,
+                    (flags & RW_NO_FINALLY)
+                        ? make_binary(p, NODE_U, make_const(p, true), neg)
+                        : make_unary(p, NODE_F, neg));
+}
+
+static Node *apply_local(NodePool *p, NodeMemo *memo, Node *n, unsigned flags) {
   if ((flags & RW_NO_WEAK_UNTIL) && n->kind == NODE_W) {
     Node *l = n->lhs, *r = n->rhs;
-    if (lacks_safety_dual(flags))
-      return formula_equal(l, r, false) ? l : simplify_weak_local(a, n, flags);
+    if (lacks_safety_dual(flags)) {
+      if (has_operand(p, r, l, NODE_OR))
+        return r;
+      Node *neg = nnf_cached(p, memo, l, false, false, false);
+      if (neg && syntax_root(p, neg) == syntax_root(p, r))
+        return make_const(p, true);
+      return simplify_weak_local(p, n, flags);
+    }
     if ((flags & RW_FINITE) && (flags & RW_NO_GLOBALLY) &&
         (flags & RW_NO_RELEASE)) {
-      Node *end = node_and(a, last_position(a), l);
-      return node_u(a, l, node_or(a, r, end));
+      Node *end = make_binary(p, NODE_AND, last_position(p), l);
+      return make_binary(p, NODE_U, l, make_binary(p, NODE_OR, r, end));
     }
-    Node *always = globally_form(a, l, flags);
-    return node_or(a, node_u(a, l, r), always);
+    Node *always = globally_form(p, l, flags);
+    return make_binary(p, NODE_OR, make_binary(p, NODE_U, l, r), always);
   }
   if ((flags & RW_NO_RELEASE) && n->kind == NODE_R) {
     Node *l = n->lhs, *r = n->rhs;
-    if (!(flags & RW_NO_WEAK_UNTIL))
-      return node_w(a, r, node_and(a, l, r));
-    if (!(flags & RW_NO_GLOBALLY)) {
-      Node *always = node_g(a, r);
-      // The until branch would fold to false. Avoid copying r into it.
-      if ((flags & RW_SIMPLIFY_WEAK) && is_false(l))
-        return always;
-      return node_or(a, node_u(a, r, node_and(a, l, r)), always);
-    }
+    // Stage through W when simplifying with G available. The next pass can
+    // fold the enclosing formula before W is lowered.
+    if (!(flags & RW_NO_WEAK_UNTIL) ||
+        ((flags & RW_SIMPLIFY_WEAK) && !(flags & RW_NO_GLOBALLY)))
+      return make_binary(p, NODE_W, r, make_binary(p, NODE_AND, l, r));
+    if (!(flags & RW_NO_GLOBALLY))
+      return make_binary(
+          p, NODE_OR, make_binary(p, NODE_U, r, make_binary(p, NODE_AND, l, r)),
+          make_unary(p, NODE_G, r));
     if (flags & RW_FINITE)
-      return node_u(a, r, node_and(a, r, node_or(a, last_position(a), l)));
-    if (flags & RW_NNF)
-      return formula_equal(l, r, false) ? l : simplify_weak_local(a, n, flags);
-    return node_not(a, node_u(a, node_not(a, l), node_not(a, r)));
+      return make_binary(
+          p, NODE_U, r,
+          make_binary(p, NODE_AND, r,
+                      make_binary(p, NODE_OR, last_position(p), l)));
+    if (flags & RW_NNF) {
+      return has_operand(p, r, l, NODE_AND) ? r
+                                            : simplify_weak_local(p, n, flags);
+    }
+    return make_unary(p, NODE_NOT,
+                      make_binary(p, NODE_U, make_unary(p, NODE_NOT, l),
+                                  make_unary(p, NODE_NOT, r)));
   }
   if ((flags & RW_NO_STRONG_RELEASE) && n->kind == NODE_M)
-    return node_u(a, n->rhs, node_and(a, n->lhs, n->rhs));
+    return make_binary(p, NODE_U, n->rhs,
+                       make_binary(p, NODE_AND, n->lhs, n->rhs));
   if ((flags & RW_NO_FINALLY) && n->kind == NODE_F)
-    return node_u(a, node_true(a), n->arg);
+    return make_binary(p, NODE_U, make_const(p, true), n->arg);
   if ((flags & RW_NO_GLOBALLY) && n->kind == NODE_G)
-    return lacks_safety_dual(flags) ? simplify_weak_local(a, n, flags)
-                                    : globally_form(a, n->arg, flags);
+    return lacks_safety_dual(flags) ? simplify_weak_local(p, n, flags)
+                                    : globally_form(p, n->arg, flags);
 
   // Push inwards.
   if ((flags & RW_PUSH_G_IN) && n->kind == NODE_G && n->arg->kind == NODE_AND) {
-    Node *r = node_g(a, n->arg->rhs);
-    Node *l = node_g(a, n->arg->lhs);
-    return node_and(a, l, r);
+    Node *r = make_unary(p, NODE_G, n->arg->rhs);
+    Node *l = make_unary(p, NODE_G, n->arg->lhs);
+    return make_binary(p, NODE_AND, l, r);
   }
   if ((flags & RW_PUSH_F_IN) && n->kind == NODE_F && n->arg->kind == NODE_OR) {
-    Node *r = node_f(a, n->arg->rhs);
-    Node *l = node_f(a, n->arg->lhs);
-    return node_or(a, l, r);
+    Node *r = make_unary(p, NODE_F, n->arg->rhs);
+    Node *l = make_unary(p, NODE_F, n->arg->lhs);
+    return make_binary(p, NODE_OR, l, r);
   }
   if ((flags & RW_PUSH_X_IN) && n->kind == NODE_X &&
       (n->arg->kind == NODE_AND || n->arg->kind == NODE_OR)) {
     Node *c = n->arg;
-    Node *l = node_x(a, c->lhs);
-    Node *r = node_x(a, c->rhs);
-    return c->kind == NODE_AND ? node_and(a, l, r) : node_or(a, l, r);
+    Node *l = make_unary(p, NODE_X, c->lhs);
+    Node *r = make_unary(p, NODE_X, c->rhs);
+    return make_binary(p, c->kind, l, r);
   }
 
   // Pull outwards.
   if (!(flags & RW_NO_GLOBALLY) && (flags & RW_PULL_G_OUT) &&
       n->kind == NODE_AND && n->lhs->kind == NODE_G && n->rhs->kind == NODE_G)
-    return node_g(a, node_and(a, n->lhs->arg, n->rhs->arg));
+    return make_unary(p, NODE_G,
+                      make_binary(p, NODE_AND, n->lhs->arg, n->rhs->arg));
   if (!(flags & RW_NO_FINALLY) && (flags & RW_PULL_F_OUT) &&
       n->kind == NODE_OR && n->lhs->kind == NODE_F && n->rhs->kind == NODE_F)
-    return node_f(a, node_or(a, n->lhs->arg, n->rhs->arg));
+    return make_unary(p, NODE_F,
+                      make_binary(p, NODE_OR, n->lhs->arg, n->rhs->arg));
   if ((flags & RW_PULL_X_OUT) && (n->kind == NODE_AND || n->kind == NODE_OR) &&
       n->lhs->kind == NODE_X && n->rhs->kind == NODE_X) {
-    Node *inner = n->kind == NODE_AND ? node_and(a, n->lhs->arg, n->rhs->arg)
-                                      : node_or(a, n->lhs->arg, n->rhs->arg);
-    return node_x(a, inner);
+    Node *inner = make_binary(p, n->kind, n->lhs->arg, n->rhs->arg);
+    return make_unary(p, NODE_X, inner);
   }
 
   // Fold constants only into operators available in the target fragment.
   if (flags & RW_SIMPLIFY_WEAK)
-    return simplify_weak_local(a, n, flags);
+    return simplify_weak_local(p, n, flags);
 
   return n;
 }
 
-static const struct {
-  unsigned flag;
-  const char *name;
-} exclusions[NODE_KIND_COUNT] = {
-    [NODE_G] = {RW_NO_GLOBALLY, "G"},       [NODE_F] = {RW_NO_FINALLY, "F"},
-    [NODE_R] = {RW_NO_RELEASE, "R"},        [NODE_W] = {RW_NO_WEAK_UNTIL, "W"},
-    [NODE_M] = {RW_NO_STRONG_RELEASE, "M"},
-};
+static Node *rw_pass(NodePool *p, NodeMemo *memo, Node *n, unsigned flags,
+                     bool interned, NodeKind parent) {
+  if (arena_failed(p->arena))
+    return nullptr;
+  unsigned children = formula_arity(n->kind);
+  if (!children)
+    return interned ? n : pool_intern_input(p, n, n);
+  Node *result = (Node *)node_memo_get(memo, (uintptr_t)n);
+  if (result)
+    return result;
 
-// Bottom-up single traversal: rewrite children, then apply the local rule.
-static Node *rw_pass(Arena *a, Node *n, unsigned flags) {
-  if (!n || arena_failed(a))
-    return nullptr;
-  Node *t;
-  // Sequence sibling allocations in GCC's historical right-first order.
-  switch (n->kind) {
-  case NODE_TRUE:
-  case NODE_FALSE:
-  case NODE_AP:
-  case NODE_INT:
-    return n;
-  case NODE_NOT:
-    t = node_not(a, rw_pass(a, n->arg, flags));
-    break;
-  case NODE_X:
-    t = node_x(a, rw_pass(a, n->arg, flags));
-    break;
-  case NODE_X_STRONG:
-    t = node_x_strong(a, rw_pass(a, n->arg, flags));
-    break;
-  case NODE_F:
-    t = node_f(a, rw_pass(a, n->arg, flags));
-    break;
-  case NODE_G:
-    // Fold G G before lowering the inner G duplicates its operand.
-    if ((flags & RW_SIMPLIFY_WEAK) && (flags & RW_NO_GLOBALLY) &&
-        n->arg->kind == NODE_G)
-      return rw_pass(a, n->arg, flags);
-    t = node_g(a, rw_pass(a, n->arg, flags));
-    break;
-  case NODE_AND: {
-    Node *r = rw_pass(a, n->rhs, flags);
-    Node *l = rw_pass(a, n->lhs, flags);
-    t = node_and(a, l, r);
-    break;
+  bool weak = flags & RW_SIMPLIFY_WEAK;
+  if (weak && has_boolean_absorber(n, parent, flags & RW_FINITE)) {
+    Node *literal = boolean_absorber(n->kind, n->rhs->kind) ? n->rhs : n->lhs;
+    result = boolean_absorber(n->kind, literal->kind)
+                 ? rw_pass(p, memo, literal, flags, interned, n->kind)
+                 : make_const(p, n->kind == NODE_OR);
+  } else {
+    Node *lhs = rw_pass(p, memo, n->arg, flags, interned, n->kind);
+    if (!lhs)
+      return nullptr;
+    if (weak && (boolean_absorber(n->kind, lhs->kind) ||
+                 (n->kind == NODE_G && (flags & RW_NO_GLOBALLY) &&
+                  n->arg->kind == NODE_G))) {
+      result = lhs;
+    } else {
+      Node shape = *n;
+      shape.arg = lhs;
+      if (children == 2)
+        shape.rhs = rw_pass(p, memo, n->rhs, flags, interned, n->kind);
+      bool unchanged =
+          interned && lhs == n->arg && (children != 2 || shape.rhs == n->rhs);
+      Node *rebuilt = unchanged ? n : pool_intern_input(p, &shape, n);
+      if (rebuilt)
+        result = apply_local(p, memo, rebuilt, flags);
+    }
   }
-  case NODE_OR: {
-    Node *r = rw_pass(a, n->rhs, flags);
-    Node *l = rw_pass(a, n->lhs, flags);
-    t = node_or(a, l, r);
-    break;
-  }
-  case NODE_IMPL: {
-    Node *r = rw_pass(a, n->rhs, flags);
-    Node *l = rw_pass(a, n->lhs, flags);
-    t = node_impl(a, l, r);
-    break;
-  }
-  case NODE_EQUIV: {
-    Node *r = rw_pass(a, n->rhs, flags);
-    Node *l = rw_pass(a, n->lhs, flags);
-    t = node_equiv(a, l, r);
-    break;
-  }
-  case NODE_U: {
-    Node *r = rw_pass(a, n->rhs, flags);
-    Node *l = rw_pass(a, n->lhs, flags);
-    t = node_u(a, l, r);
-    break;
-  }
-  case NODE_R: {
-    Node *r = rw_pass(a, n->rhs, flags);
-    Node *l = rw_pass(a, n->lhs, flags);
-    t = node_r(a, l, r);
-    break;
-  }
-  case NODE_W: {
-    Node *r = rw_pass(a, n->rhs, flags);
-    Node *l = rw_pass(a, n->lhs, flags);
-    t = node_w(a, l, r);
-    break;
-  }
-  case NODE_M: {
-    Node *r = rw_pass(a, n->rhs, flags);
-    Node *l = rw_pass(a, n->lhs, flags);
-    t = node_m(a, l, r);
-    break;
-  }
-  default:
-    assert(false && "rewrite: unexpected high-level node");
-    return n;
-  }
-  if (!t)
-    return nullptr;
-  node_copy_bounded(t, n);
-  return apply_local(a, t, flags);
+  node_memo_put(p->arena, memo, (uintptr_t)n, (uintptr_t)result);
+  return arena_failed(p->arena) ? nullptr : result;
 }
 
-// Check the finished tree independently of which rewrite (or cap) produced it.
-static const char *forbidden_operator(const Node *n, unsigned flags) {
-  if (flags & exclusions[n->kind].flag)
-    return exclusions[n->kind].name;
-  switch (n->kind) {
-  case NODE_NOT:
-    if ((flags & RW_NNF) && n->arg->kind != NODE_AP)
-      return "non-atomic negation";
-    [[fallthrough]];
-  case NODE_G:
-  case NODE_F:
-  case NODE_X:
-  case NODE_X_STRONG:
-    return forbidden_operator(n->arg, flags);
-  case NODE_R:
-  case NODE_W:
-  case NODE_M:
-  case NODE_IMPL:
-  case NODE_EQUIV:
-  case NODE_U:
-  case NODE_AND:
-  case NODE_OR: {
-    if (n->kind == NODE_IMPL && (flags & RW_NNF))
-      return "->";
-    if (n->kind == NODE_EQUIV && (flags & RW_NNF))
-      return "<->";
-    const char *left = forbidden_operator(n->lhs, flags);
-    return left ? left : forbidden_operator(n->rhs, flags);
-  }
-  default:
+// Preserve the leftmost diagnostic, visiting a shared subformula only once.
+static const char *forbidden_operator(Arena *a, Node *n, unsigned flags,
+                                      NodeMemo *seen) {
+  unsigned children = formula_arity(n->kind);
+  if (!children || arena_failed(a) || node_memo_get(seen, (uintptr_t)n))
     return nullptr;
+  node_memo_put(a, seen, (uintptr_t)n, 1);
+  if (children == 2) {
+    const char *left = forbidden_operator(a, n->lhs, flags, seen);
+    if (left)
+      return left;
   }
+  if (flags & operators[n->kind].flag)
+    return operators[n->kind].name;
+  if (flags & RW_NNF) {
+    if (n->kind == NODE_NOT && n->arg->kind != NODE_AP)
+      return "non-atomic negation";
+    if (n->kind == NODE_IMPL)
+      return "->";
+    if (n->kind == NODE_EQUIV)
+      return "<->";
+  }
+  return forbidden_operator(a, children == 2 ? n->rhs : n->arg, flags, seen);
 }
 
 Node *apply_rewrites_checked(Arena *a, Node *root, unsigned flags,
@@ -397,29 +381,76 @@ Node *apply_rewrites_checked(Arena *a, Node *root, unsigned flags,
   *forbidden = nullptr;
   if (!root || arena_failed(a))
     return nullptr;
-  if (flags == RW_NONE)
+  if (!(flags & ~(unsigned)RW_FINITE))
     return root;
 
-  // NNF first (matches syfco -s1 ordering and eliminates ->/<->).
-  if (flags & RW_NNF) {
-    root = to_nnf(a, root, true, flags & RW_FINITE);
-    if (!root)
-      return nullptr;
-  }
-
   unsigned local = flags & ~(unsigned)(RW_NNF | RW_FINITE);
-  for (int it = 0; local && it < RW_FIXPOINT_CAP; it++) {
-    Node *next = rw_pass(a, root, flags);
-    if (!next || arena_failed(a))
-      return nullptr;
-    bool stable = formula_equal(next, root, false);
-    root = next;
-    if (stable)
+  unsigned expanding = RW_SIMPLIFY_WEAK | RW_NO_RELEASE | RW_NO_WEAK_UNTIL;
+  unsigned restrictions =
+      RW_NNF | RW_NO_DERIVED | RW_NO_RELEASE | RW_NO_STRONG_RELEASE;
+  bool nnf = flags & RW_NNF;
+  bool fold = (flags & expanding) == expanding && !lacks_safety_dual(flags);
+  Arena *previous = nullptr;
+  int iterations = 0;
+  bool done = false;
+  while (root && !done) {
+    Arena *work = local ? arena_new_child(a, 16384) : a;
+    if (!work) {
+      arena_mark_failed(a);
+      root = nullptr;
       break;
+    }
+    NodePool pool = {.arena = work};
+    // The first pass releases all references to the previous work arena.
+    // The second can check for a fixpoint by identity within the same pool.
+    for (unsigned step = 0; step < 2 && root && !done; ++step) {
+      NodeMemo memo = {0};
+      pool.input_arena = !step && !previous ? a : nullptr;
+      Node *next;
+      if (nnf) {
+        next = nnf_cached(&pool, &memo, root, true, flags & RW_FINITE,
+                          flags & RW_SIMPLIFY_WEAK);
+        nnf = false;
+        done = !local;
+      } else if (fold) {
+        next =
+            rw_pass(&pool, &memo, root, RW_SIMPLIFY_WEAK | (flags & RW_FINITE),
+                    step != 0, NODE_AP);
+        fold = false;
+      } else {
+        next = rw_pass(&pool, &memo, root, flags, step != 0, NODE_AP);
+        done = ++iterations == RW_FIXPOINT_CAP ||
+               (step && next &&
+                syntax_root(&pool, root) == syntax_root(&pool, next));
+      }
+      node_memo_free(&memo);
+      root = next;
+      if (!step) {
+        arena_free(previous);
+        previous = nullptr;
+      }
+    }
+    pool_free_tables(&pool);
+    if (root && done && (flags & restrictions)) {
+      NodeMemo seen = {0};
+      *forbidden = forbidden_operator(work, root, flags, &seen);
+      node_memo_free(&seen);
+      if (*forbidden)
+        root = nullptr;
+    }
+    if (arena_failed(work)) {
+      arena_mark_failed(a);
+      *forbidden = nullptr;
+      root = nullptr;
+    }
+    if (local) {
+      previous = work;
+      if (root && done)
+        arena_take_slabs(a, work);
+    }
   }
-  if (flags & (RW_NNF | RW_NO_DERIVED | RW_NO_RELEASE | RW_NO_STRONG_RELEASE))
-    *forbidden = forbidden_operator(root, flags);
-  return *forbidden ? nullptr : root;
+  arena_free(previous);
+  return root;
 }
 
 Node *apply_rewrites(Arena *a, Node *root, unsigned flags) {

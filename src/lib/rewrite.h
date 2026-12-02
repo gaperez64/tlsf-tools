@@ -10,8 +10,8 @@
 /// original on sampled words with the independent direct-semantics evaluator.
 ///
 /// Operator replacement:
-///   RW_NO_WEAK_UNTIL : a W b => (a U b) || G a
-///   RW_NO_RELEASE    : a R b => b W (a && b)
+///   RW_NO_WEAK_UNTIL : eliminate W using available operators
+///   RW_NO_RELEASE    : eliminate R using available operators
 ///   RW_NO_STRONG_RELEASE : a M b => b U (a && b)
 ///   RW_NO_FINALLY    : F a   => true U a
 ///   RW_NO_GLOBALLY   : G a   => false R a, a W false, or a trace-specific

@@ -21,7 +21,7 @@ Finite,Mealy	((!y) U ((!y) && ((X false) || (!x))))	--nnf --no-release --no-glob
 Finite,Mealy	(!(x U false))	--weak-simplify		true
 Finite,Mealy	(!(x U true))	--weak-simplify		false
 Finite,Mealy	(!(false U y))	--weak-simplify		(!y)
-Finite,Mealy	(!(false U y))	--strong-simplify	(!y)	(((!y) U (!y)) || (G (!y)))
+Finite,Mealy	(!(false U y))	--strong-simplify	(!y)	(!y)
 Finite,Mealy	(!(x U x))	--strong-simplify	(!x)	(((!x) U (!x)) || (G (!x)))
 Finite,Mealy	(!(x U (x || y)))	--weak-simplify	(!(x || y))	(!(x U (x || y)))
 Finite,Mealy	(!(x U (y || (x || y))))	--weak-simplify	(!(x || y))	(!(x U (y || (x || y))))

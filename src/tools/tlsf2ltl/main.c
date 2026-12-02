@@ -47,8 +47,8 @@ static void usage(const char *prog) {
       "  --strong-simplify            -s0 + NNF + replace/pull set (syfco "
       "-s1)\n"
       "  --nnf                        convert to negation normal form\n"
-      "  --no-weak-until              a W b => (a U b) || G a\n"
-      "  --no-release                 a R b => b W (a && b)\n"
+      "  --no-weak-until              eliminate W using available operators\n"
+      "  --no-release                 eliminate R using available operators\n"
       "  --no-strong-release          a M b => b U (a && b)\n"
       "  --no-finally                 F a => true U a\n"
       "  --no-globally                eliminate G using available operators\n"
@@ -244,7 +244,7 @@ int main(int argc, char *argv[]) {
   }
 
   // --- Classify ---
-  ClassifiedSpec *cs = classify_spec(spec);
+  ClassifiedSpec *cs = spec_formula_lists(spec, mode != PRINT_ALL);
   if (!cs) {
     fprintf(stderr, "tlsf2ltl: classification failed (OOM)\n");
     spec_free(spec);

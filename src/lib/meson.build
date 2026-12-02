@@ -43,6 +43,8 @@ lib_sources = files(
   'intern.c',
   'liveness_class.c',
   'nnf.c',
+  'node_memo.c',
+  'node_pool.c',
   'normalize.c',
   'obfuscate.c',
   'obligation_census.c',

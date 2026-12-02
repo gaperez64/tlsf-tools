@@ -1,68 +1,70 @@
 #include "classify.h"
 
+#include "node_pool.h"
+
 #include <assert.h>
 
 // ---------------------------------------------------------------------------
 // Single-formula classification
 // ---------------------------------------------------------------------------
 
-// Returns true if the subtree rooted at n contains any liveness modality
-// (NODE_F, NODE_U, NODE_M).  In NNF, these are the only liveness indicators.
-static bool has_liveness(const Node *n) {
+// F, U and M are the only liveness indicators in NNF.
+static FormulaClass classify_node(Arena *a, NodeMemo *memo, const Node *n) {
   if (!n)
-    return false;
-
+    return FCLASS_SAFETY;
+  bool binary = false;
   switch (n->kind) {
-  // Liveness modalities
   case NODE_F:
   case NODE_U:
   case NODE_M:
-    return true;
-
-  // Safety-compatible temporal operators: recurse.
-  case NODE_X:
-  case NODE_X_STRONG:
-  case NODE_G:
-    return has_liveness(n->arg);
-
-  case NODE_R:
-  case NODE_W:
-    return has_liveness(n->lhs) || has_liveness(n->rhs);
-
-  // Boolean: recurse.
-  case NODE_NOT:
-    // In NNF, NOT only wraps APs.  But be defensive and recurse anyway.
-    return has_liveness(n->arg);
-
-  case NODE_AND:
-  case NODE_OR:
-  case NODE_IMPL:
-  case NODE_EQUIV:
-    return has_liveness(n->lhs) || has_liveness(n->rhs);
-
-  // Leaves: never liveness.
+    return FCLASS_LIVENESS;
   case NODE_TRUE:
   case NODE_FALSE:
   case NODE_AP:
   case NODE_INT:
-    return false;
-
-  // High-level nodes: should not appear after expand()+to_nnf().
+    return FCLASS_SAFETY;
+  case NODE_AND:
+  case NODE_OR:
+  case NODE_IMPL:
+  case NODE_EQUIV:
+  case NODE_R:
+  case NODE_W:
+    binary = true;
+    break;
+  case NODE_NOT:
+  case NODE_X:
+  case NODE_X_STRONG:
+  case NODE_G:
+    break;
   default:
     assert(false && "classify: unexpected high-level node (run expand first)");
-    return false;
+    return FCLASS_SAFETY;
   }
+  // Shallow formulas cost less to inspect than to cache.
+  if (!formula_arity(n->arg->kind) && (!binary || !formula_arity(n->rhs->kind)))
+    return FCLASS_SAFETY;
+  FormulaClass cls = (FormulaClass)node_memo_get(memo, (uintptr_t)n);
+  if (!cls) {
+    cls = classify_node(a, memo, binary ? n->lhs : n->arg);
+    if (binary && cls == FCLASS_SAFETY)
+      cls = classify_node(a, memo, n->rhs);
+    node_memo_put(a, memo, (uintptr_t)n, cls);
+  }
+  return arena_failed(a) ? FCLASS_UNKNOWN : cls;
 }
 
-FormulaClass classify_formula(const Node *n) {
-  return has_liveness(n) ? FCLASS_LIVENESS : FCLASS_SAFETY;
+FormulaClass classify_formula(Arena *a, const Node *n) {
+  NodeMemo memo = {0};
+  FormulaClass cls = classify_node(a, &memo, n);
+  node_memo_free(&memo);
+  return cls;
 }
 
 // ---------------------------------------------------------------------------
 // Spec-level classification
 // ---------------------------------------------------------------------------
 
-static bool fill_classified(TlsfSpec *spec, FormulaList *src,
+static bool fill_classified(Arena *a, NodeMemo *memo, FormulaList *src,
                             ClassifiedFormula **out, uint32_t *count) {
   if (src->count == 0) {
     *out = nullptr;
@@ -70,14 +72,16 @@ static bool fill_classified(TlsfSpec *spec, FormulaList *src,
     return true;
   }
 
-  ClassifiedFormula *arr =
-      ARENA_ALLOC_N(spec->arena, ClassifiedFormula, src->count);
+  ClassifiedFormula *arr = ARENA_ALLOC_N(a, ClassifiedFormula, src->count);
   if (!arr)
     return false;
 
   for (uint32_t i = 0; i < src->count; i++) {
     arr[i].formula = src->formulas[i];
-    arr[i].cls = classify_formula(src->formulas[i]);
+    arr[i].cls =
+        memo ? classify_node(a, memo, src->formulas[i]) : FCLASS_UNKNOWN;
+    if (arena_failed(a))
+      return false;
   }
 
   *out = arr;
@@ -85,19 +89,24 @@ static bool fill_classified(TlsfSpec *spec, FormulaList *src,
   return true;
 }
 
-ClassifiedSpec *classify_spec(TlsfSpec *spec) {
+ClassifiedSpec *spec_formula_lists(TlsfSpec *spec, bool classify) {
   assert(spec);
 
   ClassifiedSpec *cs = ARENA_ALLOC(spec->arena, ClassifiedSpec);
   if (!cs)
     return nullptr;
 
-  if (!fill_classified(spec, &spec->guarantee, &cs->guarantees,
-                       &cs->guarantee_count))
+  NodeMemo memo = {0};
+  NodeMemo *cache = classify ? &memo : nullptr;
+  bool ok = fill_classified(spec->arena, cache, &spec->guarantee,
+                            &cs->guarantees, &cs->guarantee_count) &&
+            fill_classified(spec->arena, cache, &spec->assert_, &cs->asserts,
+                            &cs->assert_count);
+  node_memo_free(&memo);
+  if (!ok) {
+    arena_mark_failed(spec->arena);
     return nullptr;
-
-  if (!fill_classified(spec, &spec->assert_, &cs->asserts, &cs->assert_count))
-    return nullptr;
+  }
 
   // Environment subsections: just alias the pointer arrays.
   cs->initially = spec->initially.formulas;
@@ -110,4 +119,8 @@ ClassifiedSpec *classify_spec(TlsfSpec *spec) {
   cs->assume_count = spec->assume.count;
 
   return cs;
+}
+
+ClassifiedSpec *classify_spec(TlsfSpec *spec) {
+  return spec_formula_lists(spec, true);
 }

@@ -164,7 +164,7 @@ static bool add_constraint(ConstraintCover *cov, const SectionDesc *d,
       to_nnf(a, formula, true, semantics_is_finite(cov->spec->info.semantics));
   if (!c->nnf)
     return false;
-  c->is_safety = classify_formula(c->nnf) == FCLASS_SAFETY;
+  c->is_safety = classify_formula(a, c->nnf) == FCLASS_SAFETY;
   conversion_intern_aps(&cov->aps, c->nnf);
   if (arena_failed(a))
     return false;

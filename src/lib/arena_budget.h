@@ -18,6 +18,9 @@ struct ArenaSlabArena {
   unsigned budget_steps;
 };
 
+// Move the child's allocations into the parent without relocating nodes.
+void arena_take_slabs(Arena *parent, Arena *child);
+
 bool arena_poll_budget(Arena *a, size_t bytes);
 
 // No function call or counter update for ordinary, unbudgeted frontends.
