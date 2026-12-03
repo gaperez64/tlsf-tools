@@ -1,6 +1,7 @@
 // NOLINTNEXTLINE(cert-dcl37-c)
 #define _POSIX_C_SOURCE 200809L
 
+#include "work_stack.h"
 #include "tlsf/ast_api.h"
 #include "ast_internal.h"
 
@@ -47,30 +48,41 @@ void tlsf_ast_free(TlsfAst *ast) {
 }
 
 static Node *lower_clone(Arena *arena, const Node *n) {
-  Node *copy = ARENA_ALLOC(arena, Node);
-  if (!copy)
-    return nullptr;
-  *copy = *n;
-  uint32_t count = tlsf_ast_node_child_count(public_node(n));
-  if (n->kind == NODE_AP) {
-    size_t len = strlen(n->name) + 1;
-    char *name = ARENA_ALLOC_N(arena, char, len);
-    if (!name)
+  typedef struct {
+    const Node *node;
+    Node **slot;
+  } Edge;
+  WORK_STACK(Edge, pending);
+  Node *result, **slot = &result;
+  for (;;) {
+    Node *copy = ARENA_ALLOC(arena, Node);
+    if (!copy)
       return nullptr;
-    for (size_t i = 0; i < len; ++i)
-      name[i] = (char)tolower((unsigned char)n->name[i]);
-    copy->name = name;
-  } else if (count == 1) {
-    copy->arg = lower_clone(arena, n->arg);
-    if (!copy->arg)
-      return nullptr;
-  } else if (count == 2) {
-    copy->lhs = lower_clone(arena, n->lhs);
-    copy->rhs = lower_clone(arena, n->rhs);
-    if (!copy->lhs || !copy->rhs)
-      return nullptr;
+    *copy = *n;
+    uint32_t count = tlsf_ast_node_child_count(public_node(n));
+    if (n->kind == NODE_AP) {
+      size_t len = strlen(n->name) + 1;
+      char *name = ARENA_ALLOC_N(arena, char, len);
+      if (!name)
+        return nullptr;
+      for (size_t i = 0; i < len; ++i)
+        name[i] = (char)tolower((unsigned char)n->name[i]);
+      copy->name = name;
+    } else if (count) {
+      if (count == 2 && !WORK_PUSH(pending, arena, (Edge){n->rhs, &copy->rhs}))
+        return nullptr;
+      *slot = copy;
+      slot = &copy->arg;
+      n = n->arg;
+      continue;
+    }
+    *slot = copy;
+    if (!pending.count)
+      return result;
+    Edge edge = WORK_POP(pending);
+    slot = edge.slot;
+    n = edge.node;
   }
-  return copy;
 }
 
 TlsfAst *tlsf_ast_take_conversion(TlsfSpec *spec, const Node *root,
@@ -302,27 +314,9 @@ static void *accept_default(const TlsfAstNode *node,
   return visitor->visit_default ? visitor->visit_default(ctx, node) : nullptr;
 }
 
-void *tlsf_ast_accept(const TlsfAstNode *node, const TlsfAstVisitor *visitor,
-                      void *ctx) {
-  if (!node || !visitor)
-    return nullptr;
+static void *accept_node(const TlsfAstNode *node, const TlsfAstVisitor *visitor,
+                         void *ctx, void *lhs, void *rhs) {
   TlsfAstKind kind = tlsf_ast_node_kind(node);
-  if (kind == TLSF_AST_KIND_COUNT)
-    return nullptr;
-  void *lhs = nullptr;
-  void *rhs = nullptr;
-  uint32_t children = tlsf_ast_node_child_count(node);
-  if (children > 0) {
-    lhs = tlsf_ast_accept(tlsf_ast_node_child(node, 0), visitor, ctx);
-    if (!lhs)
-      return nullptr;
-  }
-  if (children > 1) {
-    rhs = tlsf_ast_accept(tlsf_ast_node_child(node, 1), visitor, ctx);
-    if (!rhs)
-      return nullptr;
-  }
-
 #define CALL_LEAF(slot)                                                        \
   return visitor->slot ? visitor->slot(ctx) : accept_default(node, visitor, ctx)
 #define CALL_UNARY(slot)                                                       \
@@ -373,4 +367,43 @@ void *tlsf_ast_accept(const TlsfAstNode *node, const TlsfAstVisitor *visitor,
 #undef CALL_UNARY
 #undef CALL_BINARY
   return nullptr;
+}
+
+void *tlsf_ast_accept(const TlsfAstNode *node, const TlsfAstVisitor *visitor,
+                      void *ctx) {
+  if (!node || !visitor)
+    return nullptr;
+  typedef struct {
+    const TlsfAstNode *node;
+    void *left;
+    unsigned children;
+  } Frame;
+  WORK_STACK(Frame, parents);
+  void *result = nullptr;
+  for (;;) {
+    unsigned children = tlsf_ast_node_child_count(node);
+    if (children) {
+      if (!WORK_PUSH(parents, nullptr, (Frame){node, nullptr, children}))
+        break;
+      node = tlsf_ast_node_child(node, 0);
+      continue;
+    }
+    result = accept_node(node, visitor, ctx, nullptr, nullptr);
+    while (result && parents.count) {
+      Frame *f = &WORK_TOP(parents);
+      if (f->children == 2 && !f->left) {
+        f->left = result;
+        node = tlsf_ast_node_child(f->node, 1);
+        break;
+      }
+      result = accept_node(f->node, visitor, ctx, f->left ? f->left : result,
+                           f->left ? result : nullptr);
+      --parents.count;
+    }
+    if (!result || !parents.count)
+      break;
+    result = nullptr;
+  }
+  WORK_FREE(parents);
+  return result;
 }

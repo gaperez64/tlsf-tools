@@ -1,6 +1,8 @@
 #include "tlsf/expand.h"
 #include "arena_budget.h"
 #include "expand_check.h"
+#include "ast_walk.h"
+#include "node_pool.h"
 #include "provenance.h"
 
 #include <assert.h>
@@ -9,10 +11,8 @@
 #include <string.h>
 
 // Guard against non-terminating (mis-written) recursive definitions.
-// Bounds definition/expression recursion. Kept well below the depth at which a
-// runaway self-reference would overflow the C stack, while far exceeding any
-// nesting a real specification needs.
-#define MAX_DEPTH 2000
+// Operator frames do not consume the evaluation budget.
+#define MAX_EXPANSION_DEPTH 2000
 
 // ===========================================================================
 // Integer-evaluation environment
@@ -137,11 +137,8 @@ static const char *subst_name(const char *name, const char *const *formals,
   return name;
 }
 
-static Node *subst(Arena *a, const Node *n, const char *const *formals,
-                   Node *const *actuals, uint16_t nf, const Env *env) {
-  n = subst_source(a, n, env);
-  if (!n || a->failed || !arena_check_budget(a, 0))
-    return nullptr;
+static Node *subst_atom(Arena *a, const Node *n, const char *const *formals,
+                        Node *const *actuals, uint16_t nf, const Env *env) {
   switch (n->kind) {
   case NODE_TRUE:
   case NODE_FALSE:
@@ -172,137 +169,126 @@ static Node *subst(Arena *a, const Node *n, const char *const *formals,
     return (Node *)n;
 
   default:
-    break;
-  }
-
-  Node *m = ARENA_ALLOC(a, Node);
-  if (!m)
     return nullptr;
-  m->kind = n->kind;
-#define SUBST(field)                                                           \
-  do {                                                                         \
-    if (!(m->field = subst(a, n->field, formals, actuals, nf, env)))           \
-      return nullptr;                                                          \
-  } while (0)
+  }
+}
 
-  switch (n->kind) {
-  case NODE_SIZEOF: {
-    m->sizeof_name = subst_name(n->sizeof_name, formals, actuals, nf);
-    if (!m->sizeof_name) {
-      fprintf(tlsf_diagnostic_stream(),
-              "expand: typing: non-identifier SIZEOF actual\n");
+static Node *subst(Arena *a, const Node *n, const char *const *formals,
+                   Node *const *actuals, uint16_t nf, const Env *env) {
+  typedef struct {
+    const Node *source;
+    Node *copy;
+    const char *const *names;
+    Node *const *values;
+    uint16_t count;
+    unsigned child;
+  } Frame;
+  WORK_STACK(Frame, parents);
+  Node *value;
+  for (;;) {
+    n = subst_source(a, n, env);
+    if (!n || a->failed || !arena_check_budget(a, 0))
       return nullptr;
-    }
-    break;
-  }
-  case NODE_BUS_INDEX: {
-    m->bus_name = subst_name(n->bus_name, formals, actuals, nf);
-    if (!m->bus_name) {
-      fprintf(tlsf_diagnostic_stream(),
-              "expand: typing: non-identifier bus actual\n");
-      return nullptr;
-    }
-    SUBST(bus_index);
-    break;
-  }
-  case NODE_DEF_CALL:
-  case NODE_PATTERN: {
-    m->callee = n->callee;
-    m->call_argc = n->call_argc;
-    m->call_args = ARENA_ALLOC_N(a, Node *, n->call_argc);
-    if (!m->call_args)
-      return nullptr;
-    for (uint16_t i = 0; i < n->call_argc; i++)
-      SUBST(call_args[i]);
-    break;
-  }
-  case NODE_ITE: {
-    SUBST(if_cond);
-    SUBST(if_then);
-    SUBST(if_else);
-    break;
-  }
-  case NODE_FORALL:
-  case NODE_EXISTS:
-  case NODE_SUM:
-  case NODE_PRODUCT:
-  case NODE_SET_BIG_UNION:
-  case NODE_SET_BIG_INTER: {
-    m->qvar = n->qvar;
-    if (n->qlo)
-      SUBST(qlo);
-    if (n->qhi)
-      SUBST(qhi);
-    if (n->qset)
-      SUBST(qset);
-    // §4.7: substitute in the domain, but mask a rebinding in the body.
-    const char **inner_formals = ARENA_ALLOC_N(a, const char *, nf);
-    if (!inner_formals)
-      return nullptr;
-    Node **inner_actuals = ARENA_ALLOC_N(a, Node *, nf);
-    if (!inner_actuals)
-      return nullptr;
-    uint16_t count = 0;
-    for (uint16_t i = 0; i < nf; i++)
-      if (formals[i] != n->qvar) {
-        inner_formals[count] = formals[i];
-        inner_actuals[count++] = actuals[i];
+    if (n->kind <= NODE_INT || n->kind == NODE_INT_VAR)
+      value = subst_atom(a, n, formals, actuals, nf, env);
+    else {
+      Node *m = ARENA_ALLOC(a, Node);
+      if (!m)
+        return nullptr;
+      m->kind = n->kind;
+      switch (n->kind) {
+      case NODE_SIZEOF:
+      case NODE_BUS_INDEX: {
+        const char *name = subst_name(n->name, formals, actuals, nf);
+        if (!name) {
+          fprintf(tlsf_diagnostic_stream(),
+                  "expand: typing: non-identifier %s actual\n",
+                  n->kind == NODE_SIZEOF ? "SIZEOF" : "bus");
+          return nullptr;
+        }
+        m->name = name;
+        break;
       }
-    m->qbody = subst(a, n->qbody, inner_formals, inner_actuals, count, env);
-    if (!m->qbody)
-      return nullptr;
-    m->qlo_strict = n->qlo_strict;
-    m->qhi_strict = n->qhi_strict;
-    break;
+      case NODE_DEF_CALL:
+      case NODE_PATTERN:
+        m->callee = n->callee;
+        m->call_argc = n->call_argc;
+        m->call_args = ARENA_ALLOC_N(a, Node *, n->call_argc);
+        if (!m->call_args)
+          return nullptr;
+        break;
+      case NODE_SET:
+      case NODE_SET_ENUM:
+        m->set_size = n->set_size;
+        m->set_elems = ARENA_ALLOC_N(a, Node *, n->set_size);
+        if (!m->set_elems)
+          return nullptr;
+        break;
+      case NODE_FORALL:
+      case NODE_EXISTS:
+      case NODE_SUM:
+      case NODE_PRODUCT:
+      case NODE_SET_BIG_UNION:
+      case NODE_SET_BIG_INTER:
+        m->qvar = n->qvar;
+        m->qset = n->qset;
+        m->qlo_strict = n->qlo_strict;
+        m->qhi_strict = n->qhi_strict;
+        break;
+      case NODE_G_RANGE:
+      case NODE_F_RANGE:
+      case NODE_NEXT_N:
+        m->bounded.strong = n->bounded.strong;
+        break;
+      default:
+        break;
+      }
+      if (!WORK_PUSH(parents, a, (Frame){n, m, formals, actuals, nf, 0}))
+        return nullptr;
+      value = m;
+      goto next_child;
+    }
+    while (value && parents.count) {
+      Frame *f = &WORK_TOP(parents);
+      // The copy is private. Child arrays were allocated above.
+      *(Node **)ast_child_address(f->copy, f->child - 1) = value;
+    next_child:
+      f = &WORK_TOP(parents);
+      unsigned children = ast_arity(f->source);
+      if (f->child < children) {
+        formals = f->names;
+        actuals = f->values;
+        nf = f->count;
+        if (f->source->kind >= NODE_FORALL &&
+            f->source->kind <= NODE_SET_BIG_INTER && f->child + 1 == children) {
+          // A binder shadows a formal only in its body.
+          const char **names = ARENA_ALLOC_N(a, const char *, nf);
+          if (!names)
+            return nullptr;
+          Node **values = ARENA_ALLOC_N(a, Node *, nf);
+          if (!values)
+            return nullptr;
+          uint16_t count = 0;
+          for (uint16_t i = 0; i < nf; i++)
+            if (formals[i] != f->source->qvar) {
+              names[count] = formals[i];
+              values[count++] = actuals[i];
+            }
+          formals = names;
+          actuals = values;
+          nf = count;
+        }
+        n = ast_child(f->source, f->child++);
+        break;
+      }
+      value = f->copy;
+      // Children may introduce a first-use source ID for a shared node.
+      value->source_id = subst_source(a, f->source, env)->source_id;
+      --parents.count;
+    }
+    if (!value || !parents.count)
+      return value;
   }
-  case NODE_G_RANGE:
-  case NODE_F_RANGE: {
-    // Bounded temporal: only the bounds and body are used (no qvar/strict).
-    SUBST(qlo);
-    SUBST(qhi);
-    SUBST(qbody);
-    m->bounded.strong = n->bounded.strong;
-    break;
-  }
-  case NODE_SET:
-  case NODE_SET_ENUM: {
-    m->set_size = n->set_size;
-    m->set_elems = ARENA_ALLOC_N(a, Node *, n->set_size);
-    if (!m->set_elems)
-      return nullptr;
-    for (uint16_t i = 0; i < n->set_size; i++)
-      SUBST(set_elems[i]);
-    break;
-  }
-  case NODE_NOT:
-  case NODE_X:
-  case NODE_X_STRONG:
-  case NODE_F:
-  case NODE_G:
-  case NODE_INT_NEG:
-  case NODE_SET_SIZE:
-  case NODE_SET_MIN:
-  case NODE_SET_MAX: {
-    SUBST(arg);
-    break;
-  }
-  case NODE_NEXT_N: {
-    SUBST(lhs);
-    SUBST(rhs);
-    m->bounded.strong = n->bounded.strong;
-    break;
-  }
-  default: { // all binary nodes (boolean / temporal / arithmetic / compare)
-    SUBST(lhs);
-    SUBST(rhs);
-    break;
-  }
-  }
-#undef SUBST
-  // Recursion may introduce a fallback for a shared source node.
-  // Only annotate the fresh copy after resolving that fallback.
-  m->source_id = subst_source(a, n, env)->source_id;
-  return m;
 }
 
 // ===========================================================================
@@ -340,7 +326,7 @@ static SignalDecl *resolved_signal(const TlsfSpec *spec, const char *name,
                 "expand: typing: cyclic bus width dependency: %s\n", name);
         return nullptr;
       }
-      if (depth > MAX_DEPTH) {
+      if (depth > MAX_EXPANSION_DEPTH) {
         fprintf(tlsf_diagnostic_stream(), "expand: recursion too deep\n");
         return nullptr;
       }
@@ -527,12 +513,107 @@ static bool integer_overflow(const char *operation) {
   return false;
 }
 
+static bool eval_binary(NodeKind kind, int64_t a, int64_t b, int64_t *out) {
+  switch (kind) {
+  case NODE_AND:
+    *out = a && b;
+    return true;
+  case NODE_OR:
+    *out = a || b;
+    return true;
+  case NODE_IMPL:
+    *out = !a || b;
+    return true;
+  case NODE_EQUIV:
+    *out = a == b;
+    return true;
+  case NODE_INT_ADD:
+    if (__builtin_add_overflow(a, b, out))
+      return integer_overflow("addition");
+    break;
+  case NODE_INT_SUB:
+    // Also used by the implicit width-to-upper-bound conversion in b[N].
+    if (__builtin_sub_overflow(a, b, out))
+      return integer_overflow("subtraction");
+    break;
+  case NODE_INT_MUL:
+    if (__builtin_mul_overflow(a, b, out))
+      return integer_overflow("multiplication");
+    break;
+  case NODE_INT_DIV:
+  case NODE_INT_MOD:
+    if (b == 0) {
+      fprintf(tlsf_diagnostic_stream(), "expand: division by zero\n");
+      return false;
+    }
+    if (a == INT64_MIN && b == -1)
+      return integer_overflow(kind == NODE_INT_DIV ? "division" : "remainder");
+    *out = kind == NODE_INT_DIV ? a / b : a % b;
+    break;
+  default:
+    assert(false && "unexpected scalar operator");
+    return false;
+  }
+  return true;
+}
+
+static bool eval_scalar_chain(const TlsfSpec *spec, const Node *n,
+                              const Env *env, int64_t *out, int depth,
+                              bool boolean) {
+  typedef struct {
+    const Node *node;
+    int64_t left;
+    bool have_left;
+  } Frame;
+  WORK_STACK(Frame, parents);
+  int64_t result;
+  for (;;) {
+    bool op = boolean ? n->kind >= NODE_NOT && n->kind <= NODE_EQUIV
+                      : n->kind >= NODE_INT_ADD && n->kind <= NODE_INT_NEG;
+    if (op) {
+      if (!arena_check_budget(spec->arena, 0) ||
+          !WORK_PUSH(parents, spec->arena, (Frame){.node = n}))
+        return false;
+      n = n->arg;
+      continue;
+    }
+    if (boolean) {
+      bool value;
+      if (!eval_bool(spec, n, env, &value, depth))
+        return false;
+      result = value;
+    } else if (!eval_int(spec, n, env, &result, depth))
+      return false;
+    while (parents.count) {
+      Frame *f = &WORK_TOP(parents);
+      n = f->node;
+      if (n->kind == NODE_NOT)
+        result = !result;
+      else if (n->kind == NODE_INT_NEG) {
+        if (__builtin_sub_overflow((int64_t)0, result, &result))
+          return integer_overflow("negation");
+      } else if (!f->have_left) {
+        f->left = result;
+        f->have_left = true;
+        n = n->rhs;
+        break;
+      } else if (!eval_binary(n->kind, f->left, result, &result))
+        return false;
+      --parents.count;
+    }
+    if (!parents.count) {
+      *out = result;
+      return true;
+    }
+  }
+}
+
 static bool eval_int(const TlsfSpec *spec, const Node *n, const Env *env,
                      int64_t *out, int depth) {
   if (!arena_check_budget(spec->arena, 0))
     return false;
   Env lexical = declaration_env(env);
-  if (depth > MAX_DEPTH) {
+  if (depth > MAX_EXPANSION_DEPTH) {
     fprintf(tlsf_diagnostic_stream(), "expand: recursion too deep\n");
     return false;
   }
@@ -601,14 +682,6 @@ static bool eval_int(const TlsfSpec *spec, const Node *n, const Env *env,
     *out = value;
     return true;
   }
-  case NODE_INT_NEG: {
-    int64_t a;
-    if (!eval_int(spec, n->arg, env, &a, depth))
-      return false;
-    if (__builtin_sub_overflow((int64_t)0, a, out))
-      return integer_overflow("negation");
-    return true;
-  }
   case NODE_DEF_CALL: {
     const DefDecl *d = find_def(spec, n->callee, n->call_argc);
     if (!d) {
@@ -628,46 +701,13 @@ static bool eval_int(const TlsfSpec *spec, const Node *n, const Env *env,
   case NODE_SUM:
   case NODE_PRODUCT:
     return eval_int_reduction(spec, n, env, out, depth + 1);
+  case NODE_INT_NEG:
   case NODE_INT_ADD:
   case NODE_INT_SUB:
   case NODE_INT_MUL:
   case NODE_INT_DIV:
-  case NODE_INT_MOD: {
-    int64_t a, b;
-    if (!eval_int(spec, n->lhs, env, &a, depth) ||
-        !eval_int(spec, n->rhs, env, &b, depth))
-      return false;
-    if ((n->kind == NODE_INT_DIV || n->kind == NODE_INT_MOD) && b == 0) {
-      fprintf(tlsf_diagnostic_stream(), "expand: division by zero\n");
-      return false;
-    }
-    switch (n->kind) {
-    case NODE_INT_ADD:
-      if (__builtin_add_overflow(a, b, out))
-        return integer_overflow("addition");
-      break;
-    case NODE_INT_SUB:
-      // Also used by the implicit width-to-upper-bound conversion in b[N].
-      if (__builtin_sub_overflow(a, b, out))
-        return integer_overflow("subtraction");
-      break;
-    case NODE_INT_MUL:
-      if (__builtin_mul_overflow(a, b, out))
-        return integer_overflow("multiplication");
-      break;
-    case NODE_INT_DIV:
-      if (a == INT64_MIN && b == -1)
-        return integer_overflow("division");
-      *out = a / b;
-      break;
-    default:
-      if (a == INT64_MIN && b == -1)
-        return integer_overflow("remainder");
-      *out = a % b;
-      break;
-    }
-    return true;
-  }
+  case NODE_INT_MOD:
+    return eval_scalar_chain(spec, n, env, out, depth, false);
   default:
     fprintf(tlsf_diagnostic_stream(),
             "expand: non-integer expression in numeric context\n");
@@ -680,7 +720,7 @@ static bool eval_bool(const TlsfSpec *spec, const Node *n, const Env *env,
   if (!arena_check_budget(spec->arena, 0))
     return false;
   Env lexical = declaration_env(env);
-  if (depth > MAX_DEPTH) {
+  if (depth > MAX_EXPANSION_DEPTH) {
     fprintf(tlsf_diagnostic_stream(), "expand: recursion too deep\n");
     return false;
   }
@@ -746,35 +786,15 @@ static bool eval_bool(const TlsfSpec *spec, const Node *n, const Env *env,
     *out = found;
     return true;
   }
-  case NODE_NOT: {
-    bool x;
-    if (!eval_bool(spec, n->arg, env, &x, depth))
-      return false;
-    *out = !x;
-    return true;
-  }
+  case NODE_NOT:
   case NODE_AND:
   case NODE_OR:
   case NODE_IMPL:
   case NODE_EQUIV: {
-    bool a, b;
-    if (!eval_bool(spec, n->lhs, env, &a, depth) ||
-        !eval_bool(spec, n->rhs, env, &b, depth))
+    int64_t value;
+    if (!eval_scalar_chain(spec, n, env, &value, depth, true))
       return false;
-    switch (n->kind) {
-    case NODE_AND:
-      *out = a && b;
-      break;
-    case NODE_OR:
-      *out = a || b;
-      break;
-    case NODE_IMPL:
-      *out = !a || b;
-      break;
-    default:
-      *out = a == b;
-      break;
-    }
+    *out = value != 0;
     return true;
   }
   case NODE_ITE: {
@@ -829,112 +849,126 @@ static bool eval_bool(const TlsfSpec *spec, const Node *n, const Env *env,
 // padding/unions.
 static bool node_structural_equal(Arena *arena, const Node *lhs,
                                   const Node *rhs) {
-  if (arena && !arena_check_budget(arena, 0))
-    return false;
-  if (lhs == rhs)
-    return true;
-  if (!lhs || !rhs || lhs->kind != rhs->kind)
-    return false;
-  // Compare the active payload of every kind. Source IDs, origin bindings and
-  // expanded bounded metadata describe provenance, not formula meaning. The
-  // strong flag is semantic on the three pre-expansion bounded kinds below.
-  switch (lhs->kind) {
-  case NODE_TRUE:
-  case NODE_FALSE:
-    return true;
-  case NODE_INT:
-    return lhs->ival == rhs->ival;
-  case NODE_AP:
-  case NODE_INT_VAR:
-    return lhs->name == rhs->name;
-  case NODE_SIZEOF:
-    return lhs->sizeof_name == rhs->sizeof_name;
-  case NODE_NOT:
-  case NODE_X:
-  case NODE_X_STRONG:
-  case NODE_F:
-  case NODE_G:
-  case NODE_INT_NEG:
-  case NODE_SET_SIZE:
-  case NODE_SET_MIN:
-  case NODE_SET_MAX:
-    return node_structural_equal(arena, lhs->arg, rhs->arg);
-  case NODE_BUS_INDEX:
-    return lhs->bus_name == rhs->bus_name &&
-           node_structural_equal(arena, lhs->bus_index, rhs->bus_index);
-  case NODE_DEF_CALL:
-  case NODE_PATTERN:
-    if (lhs->callee != rhs->callee || lhs->call_argc != rhs->call_argc)
-      return false;
-    for (uint16_t i = 0; i < lhs->call_argc; i++)
-      if (!node_structural_equal(arena, lhs->call_args[i], rhs->call_args[i]))
-        return false;
-    return true;
-  case NODE_ITE:
-    return node_structural_equal(arena, lhs->if_cond, rhs->if_cond) &&
-           node_structural_equal(arena, lhs->if_then, rhs->if_then) &&
-           node_structural_equal(arena, lhs->if_else, rhs->if_else);
-  case NODE_FORALL:
-  case NODE_EXISTS:
-  case NODE_SUM:
-  case NODE_PRODUCT:
-  case NODE_SET_BIG_UNION:
-  case NODE_SET_BIG_INTER:
-    return lhs->qvar == rhs->qvar &&
-           node_structural_equal(arena, lhs->qlo, rhs->qlo) &&
-           node_structural_equal(arena, lhs->qhi, rhs->qhi) &&
-           node_structural_equal(arena, lhs->qset, rhs->qset) &&
-           node_structural_equal(arena, lhs->qbody, rhs->qbody) &&
-           lhs->qlo_strict == rhs->qlo_strict &&
-           lhs->qhi_strict == rhs->qhi_strict;
-  case NODE_G_RANGE:
-  case NODE_F_RANGE:
-    return node_structural_equal(arena, lhs->qlo, rhs->qlo) &&
-           node_structural_equal(arena, lhs->qhi, rhs->qhi) &&
-           node_structural_equal(arena, lhs->qbody, rhs->qbody) &&
-           lhs->bounded.strong == rhs->bounded.strong;
-  case NODE_SET:
-  case NODE_SET_ENUM:
-    if (lhs->set_size != rhs->set_size)
-      return false;
-    for (uint16_t i = 0; i < lhs->set_size; i++)
-      if (!node_structural_equal(arena, lhs->set_elems[i], rhs->set_elems[i]))
-        return false;
-    return true;
-  case NODE_NEXT_N:
-    return lhs->bounded.strong == rhs->bounded.strong &&
-           node_structural_equal(arena, lhs->lhs, rhs->lhs) &&
-           node_structural_equal(arena, lhs->rhs, rhs->rhs);
-  case NODE_AND:
-  case NODE_OR:
-  case NODE_IMPL:
-  case NODE_EQUIV:
-  case NODE_R:
-  case NODE_W:
-  case NODE_U:
-  case NODE_M:
-  case NODE_INT_ADD:
-  case NODE_INT_SUB:
-  case NODE_INT_MUL:
-  case NODE_INT_DIV:
-  case NODE_INT_MOD:
-  case NODE_CMP_EQ:
-  case NODE_CMP_NE:
-  case NODE_CMP_LT:
-  case NODE_CMP_LE:
-  case NODE_CMP_GT:
-  case NODE_CMP_GE:
-  case NODE_SET_UNION:
-  case NODE_SET_INTER:
-  case NODE_SET_DIFF:
-  case NODE_IN:
-  case NODE_MATCH:
-    return node_structural_equal(arena, lhs->lhs, rhs->lhs) &&
-           node_structural_equal(arena, lhs->rhs, rhs->rhs);
-  case NODE_KIND_COUNT:
-    return false;
+  typedef struct {
+    const Node *left, *right;
+  } Pair;
+  WORK_STACK(Pair, pending);
+  bool equal = false;
+  for (;;) {
+    if (arena && !arena_check_budget(arena, 0))
+      break;
+    if (lhs != rhs) {
+      if (!lhs || !rhs || lhs->kind != rhs->kind)
+        break;
+      unsigned children = ast_arity(lhs);
+      switch (lhs->kind) {
+      case NODE_INT:
+        if (lhs->ival != rhs->ival)
+          goto done;
+        break;
+      case NODE_AP:
+      case NODE_INT_VAR:
+      case NODE_SIZEOF:
+      case NODE_BUS_INDEX:
+        if (lhs->name != rhs->name)
+          goto done;
+        break;
+      case NODE_DEF_CALL:
+      case NODE_PATTERN:
+        if (lhs->callee != rhs->callee || lhs->call_argc != rhs->call_argc)
+          goto done;
+        break;
+      case NODE_SET:
+      case NODE_SET_ENUM:
+        if (lhs->set_size != rhs->set_size)
+          goto done;
+        break;
+      case NODE_FORALL:
+      case NODE_EXISTS:
+      case NODE_SUM:
+      case NODE_PRODUCT:
+      case NODE_SET_BIG_UNION:
+      case NODE_SET_BIG_INTER:
+        if (lhs->qvar != rhs->qvar || lhs->qlo_strict != rhs->qlo_strict ||
+            lhs->qhi_strict != rhs->qhi_strict)
+          goto done;
+        // Match every payload field, even on a partially constructed binder.
+        if (!WORK_PUSH(pending, arena, (Pair){lhs->qbody, rhs->qbody}) ||
+            !WORK_PUSH(pending, arena, (Pair){lhs->qset, rhs->qset}) ||
+            !WORK_PUSH(pending, arena, (Pair){lhs->qhi, rhs->qhi}) ||
+            !WORK_PUSH(pending, arena, (Pair){lhs->qlo, rhs->qlo}))
+          goto done;
+        children = 0;
+        break;
+      case NODE_G_RANGE:
+      case NODE_F_RANGE:
+      case NODE_NEXT_N:
+        if (lhs->bounded.strong != rhs->bounded.strong)
+          goto done;
+        break;
+      case NODE_KIND_COUNT:
+        goto done;
+      case NODE_TRUE:
+      case NODE_FALSE:
+      case NODE_NOT:
+      case NODE_AND:
+      case NODE_OR:
+      case NODE_IMPL:
+      case NODE_EQUIV:
+      case NODE_X:
+      case NODE_G:
+      case NODE_R:
+      case NODE_W:
+      case NODE_F:
+      case NODE_U:
+      case NODE_M:
+      case NODE_X_STRONG:
+      case NODE_INT_ADD:
+      case NODE_INT_SUB:
+      case NODE_INT_MUL:
+      case NODE_INT_DIV:
+      case NODE_INT_MOD:
+      case NODE_INT_NEG:
+      case NODE_CMP_EQ:
+      case NODE_CMP_NE:
+      case NODE_CMP_LT:
+      case NODE_CMP_LE:
+      case NODE_CMP_GT:
+      case NODE_CMP_GE:
+      case NODE_ITE:
+      case NODE_SET_UNION:
+      case NODE_SET_INTER:
+      case NODE_SET_DIFF:
+      case NODE_SET_SIZE:
+      case NODE_SET_MIN:
+      case NODE_SET_MAX:
+      case NODE_IN:
+      case NODE_MATCH:
+        break;
+      }
+      if (children) {
+        while (--children)
+          if (!WORK_PUSH(
+                  pending, arena,
+                  (Pair){ast_child(lhs, children), ast_child(rhs, children)}))
+            goto done;
+        lhs = ast_child(lhs, 0);
+        rhs = ast_child(rhs, 0);
+        continue;
+      }
+    }
+    if (!pending.count) {
+      equal = true;
+      break;
+    }
+    Pair pair = WORK_POP(pending);
+    lhs = pair.left;
+    rhs = pair.right;
   }
-  return false;
+done:
+  if (!arena)
+    WORK_FREE(pending);
+  return equal;
 }
 
 static int value_equal(Arena *arena, const EvalValue *lhs,
@@ -949,7 +983,7 @@ static int value_equal(Arena *arena, const EvalValue *lhs,
   case EVAL_VALUE_NODE: {
     bool equal = node_structural_equal(arena, lhs->key ? lhs->key : lhs->node,
                                        rhs->key ? rhs->key : rhs->node);
-    return arena->cancelled && arena->failed ? -1 : equal;
+    return arena->failed ? -1 : equal;
   }
   case EVAL_VALUE_SET:
     if (lhs->set->count != rhs->set->count)
@@ -997,7 +1031,7 @@ static bool eval_value(const TlsfSpec *spec, const Node *n, const Env *env,
   if (!arena_check_budget(spec->arena, 0))
     return false;
   Env lexical = declaration_env(env);
-  if (depth > MAX_DEPTH) {
+  if (depth > MAX_EXPANSION_DEPTH) {
     fprintf(tlsf_diagnostic_stream(), "expand: recursion too deep\n");
     return false;
   }
@@ -1103,12 +1137,66 @@ static bool eval_value(const TlsfSpec *spec, const Node *n, const Env *env,
   }
 }
 
+static bool eval_set_chain(const TlsfSpec *spec, const Node *n, const Env *env,
+                           EvalSet **out, int depth) {
+  typedef struct {
+    const Node *node;
+    EvalSet *left;
+  } Frame;
+  WORK_STACK(Frame, parents);
+  Arena *arena = spec->arena;
+  EvalSet *value;
+  for (;;) {
+    if (n->kind >= NODE_SET_UNION && n->kind <= NODE_SET_DIFF) {
+      if (!arena_check_budget(arena, 0) ||
+          !WORK_PUSH(parents, arena, (Frame){n, nullptr}))
+        return false;
+      n = n->lhs;
+      continue;
+    }
+    if (!eval_set(spec, n, env, &value, depth))
+      return false;
+    while (parents.count) {
+      Frame *f = &WORK_TOP(parents);
+      n = f->node;
+      if (!f->left) {
+        f->left = value;
+        n = n->rhs;
+        break;
+      }
+      EvalSet *lhs = f->left, *rhs = value;
+      EvalSet *set = set_new(arena);
+      if (!set)
+        return false;
+      for (uint32_t i = 0; i < lhs->count; i++) {
+        int in_rhs = set_contains(arena, rhs, &lhs->items[i]);
+        if (in_rhs < 0)
+          return false;
+        if ((n->kind == NODE_SET_INTER && in_rhs) ||
+            (n->kind == NODE_SET_DIFF && !in_rhs) || n->kind == NODE_SET_UNION)
+          if (!set_add(arena, set, lhs->items[i]))
+            return false;
+      }
+      if (n->kind == NODE_SET_UNION)
+        for (uint32_t i = 0; i < rhs->count; i++)
+          if (!set_add(arena, set, rhs->items[i]))
+            return false;
+      value = set;
+      --parents.count;
+    }
+    if (!parents.count) {
+      *out = value;
+      return true;
+    }
+  }
+}
+
 static bool eval_set(const TlsfSpec *spec, const Node *n, const Env *env,
                      EvalSet **out, int depth) {
   if (!arena_check_budget(spec->arena, 0))
     return false;
   Env lexical = declaration_env(env);
-  if (depth > MAX_DEPTH) {
+  if (depth > MAX_EXPANSION_DEPTH) {
     fprintf(tlsf_diagnostic_stream(), "expand: recursion too deep\n");
     return false;
   }
@@ -1162,31 +1250,8 @@ static bool eval_set(const TlsfSpec *spec, const Node *n, const Env *env,
     *out = set;
     return true;
   }
-  if (n->kind == NODE_SET_UNION || n->kind == NODE_SET_INTER ||
-      n->kind == NODE_SET_DIFF) {
-    EvalSet *lhs, *rhs;
-    if (!eval_set(spec, n->lhs, env, &lhs, depth + 1) ||
-        !eval_set(spec, n->rhs, env, &rhs, depth + 1))
-      return false;
-    EvalSet *set = set_new(arena);
-    if (!set)
-      return false;
-    for (uint32_t i = 0; i < lhs->count; i++) {
-      int in_rhs = set_contains(arena, rhs, &lhs->items[i]);
-      if (in_rhs < 0)
-        return false;
-      if ((n->kind == NODE_SET_INTER && in_rhs) ||
-          (n->kind == NODE_SET_DIFF && !in_rhs) || n->kind == NODE_SET_UNION)
-        if (!set_add(arena, set, lhs->items[i]))
-          return false;
-    }
-    if (n->kind == NODE_SET_UNION)
-      for (uint32_t i = 0; i < rhs->count; i++)
-        if (!set_add(arena, set, rhs->items[i]))
-          return false;
-    *out = set;
-    return true;
-  }
+  if (n->kind >= NODE_SET_UNION && n->kind <= NODE_SET_DIFF)
+    return eval_set_chain(spec, n, env, out, depth);
   if (n->kind == NODE_AP || n->kind == NODE_INT_VAR) {
     const DefDecl *d = find_def(spec, n->name, 0);
     if (d)
@@ -1383,69 +1448,92 @@ static bool name_is_declared(const TlsfSpec *spec, const char *name) {
 static bool match_pattern(const TlsfSpec *spec, Node *subject,
                           const Node *pattern, PatternBinding **bindings,
                           bool *ok) {
-  if (!arena_check_budget(spec->arena, 0)) {
-    *ok = false;
-    return false;
-  }
-  if (pattern->kind == NODE_AP) {
-    if (strcmp(pattern->name, "_") == 0)
-      return true;
-    if (name_is_declared(spec, pattern->name)) {
+  typedef struct {
+    Node *subject;
+    const Node *pattern;
+  } Pair;
+  WORK_STACK(Pair, pending);
+  for (;;) {
+    if (!arena_check_budget(spec->arena, 0)) {
+      *ok = false;
+      return false;
+    }
+    if (pattern->kind == NODE_AP) {
+      if (strcmp(pattern->name, "_") == 0)
+        goto matched;
+      if (name_is_declared(spec, pattern->name)) {
+        fprintf(tlsf_diagnostic_stream(),
+                "expand: Binding Error: pattern identifier '%s' has a "
+                "conflicting definition\n",
+                pattern->name);
+        *ok = false;
+        return false;
+      }
+      for (PatternBinding *b = *bindings; b; b = b->next)
+        if (b->name == pattern->name) {
+          bool equal = node_structural_equal(spec->arena, b->value, subject);
+          *ok = !spec->arena->failed;
+          if (!equal)
+            return false;
+          goto matched;
+        }
+      PatternBinding *binding = ARENA_ALLOC(spec->arena, PatternBinding);
+      if (!binding) {
+        *ok = false;
+        return false;
+      }
+      binding->name = pattern->name;
+      binding->value = subject;
+      binding->next = *bindings;
+      *bindings = binding;
+      goto matched;
+    }
+    if (subject->kind != pattern->kind)
+      return false;
+    switch (pattern->kind) {
+    case NODE_TRUE:
+    case NODE_FALSE:
+      goto matched;
+    case NODE_NOT:
+    case NODE_X:
+    case NODE_X_STRONG:
+    case NODE_F:
+    case NODE_G:
+      subject = subject->arg;
+      pattern = pattern->arg;
+      continue;
+    case NODE_AND:
+    case NODE_OR:
+    case NODE_IMPL:
+    case NODE_EQUIV:
+    case NODE_U:
+    case NODE_R:
+    case NODE_W:
+    case NODE_M:
+      if (!WORK_PUSH(pending, spec->arena,
+                     (Pair){subject->rhs, pattern->rhs})) {
+        *ok = false;
+        return false;
+      }
+      subject = subject->lhs;
+      pattern = pattern->lhs;
+      continue;
+    case NODE_DEF_CALL:
       fprintf(tlsf_diagnostic_stream(),
               "expand: Binding Error: pattern identifier '%s' has a "
               "conflicting definition\n",
-              pattern->name);
+              pattern->callee);
       *ok = false;
       return false;
-    }
-    for (PatternBinding *b = *bindings; b; b = b->next)
-      if (b->name == pattern->name) {
-        bool equal = node_structural_equal(spec->arena, b->value, subject);
-        *ok = !spec->arena->failed;
-        return equal;
-      }
-    PatternBinding *binding = ARENA_ALLOC(spec->arena, PatternBinding);
-    if (!binding) {
-      *ok = false;
+    default:
       return false;
     }
-    binding->name = pattern->name;
-    binding->value = subject;
-    binding->next = *bindings;
-    *bindings = binding;
-    return true;
-  }
-  if (subject->kind != pattern->kind)
-    return false;
-  switch (pattern->kind) {
-  case NODE_TRUE:
-  case NODE_FALSE:
-    return true;
-  case NODE_NOT:
-  case NODE_X:
-  case NODE_X_STRONG:
-  case NODE_F:
-  case NODE_G:
-    return match_pattern(spec, subject->arg, pattern->arg, bindings, ok);
-  case NODE_AND:
-  case NODE_OR:
-  case NODE_IMPL:
-  case NODE_EQUIV:
-  case NODE_U:
-  case NODE_R:
-  case NODE_W:
-  case NODE_M:
-    return match_pattern(spec, subject->lhs, pattern->lhs, bindings, ok) &&
-           match_pattern(spec, subject->rhs, pattern->rhs, bindings, ok);
-  case NODE_DEF_CALL:
-    fprintf(tlsf_diagnostic_stream(),
-            "expand: Binding Error: pattern identifier '%s' has a "
-            "conflicting definition\n",
-            pattern->callee);
-    *ok = false;
-    return false;
-  default:
-    return false;
+  matched:
+    if (!pending.count)
+      return true;
+    Pair pair = WORK_POP(pending);
+    subject = pair.subject;
+    pattern = pair.pattern;
   }
 }
 
@@ -1627,44 +1715,44 @@ static Node *expand_quantifier(TlsfSpec *spec, const Node *n, const Env *env,
   return acc;
 }
 
-// shortcut: cap budgeted fold-seed trees before recursive consumers; use
-// iterative walks if deeper trees are needed.
-[[gnu::cold]] static bool generated_depth(Arena *arena, const Node *node,
-                                          unsigned depth) {
-  if (!arena_check_budget(arena, 0))
-    return false;
-  if (depth > MAX_DEPTH) {
-    fprintf(tlsf_diagnostic_stream(),
-            "expand: generated AST depth exceeds limit %u\n", MAX_DEPTH);
-    arena_mark_failed(arena);
-    return false;
-  }
-  switch (node->kind) {
-  case NODE_TRUE:
-  case NODE_FALSE:
-  case NODE_AP:
-    return true;
-  case NODE_NOT:
-  case NODE_X:
-  case NODE_X_STRONG:
-  case NODE_F:
-  case NODE_G:
-    return generated_depth(arena, node->arg, depth + 1);
-  default:
-    return generated_depth(arena, node->lhs, depth + 1) &&
-           generated_depth(arena, node->rhs, depth + 1);
+// The native fold-seed probe explicitly requests this admission limit for
+// its downstream solver. Ordinary conversion and value capture do not use it.
+enum { FOLD_SEED_DEPTH_LIMIT = 2000 };
+[[gnu::cold]] static bool generated_depth(Arena *arena, const Node *node) {
+  typedef struct {
+    const Node *node;
+    unsigned depth;
+  } Frame;
+  WORK_STACK(Frame, pending);
+  unsigned depth = 0;
+  for (;;) {
+    if (!arena_check_budget(arena, 0))
+      return false;
+    if (depth > FOLD_SEED_DEPTH_LIMIT) {
+      fprintf(tlsf_diagnostic_stream(),
+              "expand: generated AST depth exceeds limit %u\n",
+              FOLD_SEED_DEPTH_LIMIT);
+      arena_mark_failed(arena);
+      return false;
+    }
+    unsigned arity = formula_arity(node->kind);
+    if (arity) {
+      ++depth;
+      if (arity == 2 && !WORK_PUSH(pending, arena, (Frame){node->rhs, depth}))
+        return false;
+      node = node->arg;
+      continue;
+    }
+    if (!pending.count)
+      return true;
+    Frame f = WORK_POP(pending);
+    node = f.node;
+    depth = f.depth;
   }
 }
 
-static Node *expand_node(TlsfSpec *spec, const Node *n, const Env *env,
-                         bool *ok, int depth) {
-  n = subst_source(spec->arena, n, env);
-  if (!*ok || !n || spec->arena->failed ||
-      !arena_check_budget(spec->arena, 0)) {
-    *ok = false;
-    return nullptr;
-  }
-  Node *result = expand_node_impl(spec, n, env, ok, depth);
+static Node *record_expansion(TlsfSpec *spec, const Node *n, const Env *env,
+                              bool *ok, Node *result) {
   if (!result || spec->arena->failed) {
     *ok = false;
     return nullptr;
@@ -1687,7 +1775,7 @@ static Node *expand_node(TlsfSpec *spec, const Node *n, const Env *env,
   if (!spec->capture_provenance)
     return result;
   if (spec->limit_generated_depth && spec->arena->cancelled &&
-      !generated_depth(spec->arena, result, 0)) {
+      !generated_depth(spec->arena, result)) {
     *ok = false;
     return nullptr;
   }
@@ -1717,35 +1805,173 @@ static Node *expand_node(TlsfSpec *spec, const Node *n, const Env *env,
   return copy;
 }
 
+// A bounded operator evaluates its bounds once, then requests fresh body
+// copies in the same order as the TLSF range expansion.
+typedef struct {
+  int64_t lo, hi, k;
+  Node *acc, *first;
+} BoundExpansion;
+
+static bool start_bound(TlsfSpec *spec, const Node *n, const Env *env,
+                        int depth, BoundExpansion *b) {
+  if (n->kind == NODE_NEXT_N) {
+    if (!eval_int(spec, n->lhs, env, &b->lo, depth))
+      return false;
+    b->hi = b->lo;
+    if (b->lo >= 0)
+      return true;
+    fprintf(tlsf_diagnostic_stream(), "expand: negative count in X[...]\n");
+    return false;
+  }
+  if (!eval_int(spec, n->qlo, env, &b->lo, depth) ||
+      !eval_int(spec, n->qhi, env, &b->hi, depth))
+    return false;
+  b->k = env->identity ? b->hi : b->lo;
+  if (b->lo >= 0 && b->hi >= 0)
+    return true;
+  fprintf(tlsf_diagnostic_stream(), "expand: negative bound in G[..]/F[..]\n");
+  return false;
+}
+
+static Node *next_power(Arena *a, bool strong, Node *body, int64_t count) {
+  for (int64_t i = 0; i < count && body; ++i)
+    body = strong ? node_x_strong(a, body) : node_x(a, body);
+  return body;
+}
+
+static Node *finish_bound(Arena *a, const Node *n, bool identity,
+                          BoundExpansion *b, Node *body, bool *again) {
+  bool strong = n->bounded.strong;
+  if (n->kind == NODE_NEXT_N) {
+    Node *power = next_power(a, strong, body, b->lo);
+    return power ? with_bounded(a, power, n, BOUNDED_NEXT, b->lo, b->hi, body)
+                 : nullptr;
+  }
+  bool conj = n->kind == NODE_G_RANGE;
+  if (identity) {
+    // §4.8 uses X^lo (body op X(body op ... X body)).
+    b->acc = !b->acc ? body
+             : conj  ? node_and(a, body, b->acc)
+                     : node_or(a, body, b->acc);
+    if (b->k == b->lo)
+      return next_power(a, strong, b->acc, b->lo);
+    --b->k;
+    b->acc = next_power(a, strong, b->acc, 1);
+  } else {
+    if (!b->first)
+      b->first = body;
+    body = next_power(a, strong, body, b->k);
+    if (!body)
+      return nullptr;
+    b->acc = !b->acc ? body
+             : conj  ? node_and(a, b->acc, body)
+                     : node_or(a, b->acc, body);
+    if (!b->acc || b->k == b->hi)
+      return b->acc ? with_bounded(a, b->acc, n,
+                                   conj ? BOUNDED_G_RANGE : BOUNDED_F_RANGE,
+                                   b->lo, b->hi, b->first)
+                    : nullptr;
+    ++b->k;
+  }
+  *again = true;
+  return b->acc;
+}
+
+static Node *expand_node(TlsfSpec *spec, const Node *n, const Env *env,
+                         bool *ok, int depth) {
+  typedef struct {
+    const Node *node;
+    union {
+      Node *left;
+      BoundExpansion *bound;
+    };
+  } Frame;
+  WORK_STACK(Frame, parents);
+  Arena *a = spec->arena;
+  Node *result;
+  for (;;) {
+    n = subst_source(a, n, env);
+    if (!*ok || !n || a->failed || !arena_check_budget(a, 0))
+      break;
+    if (n->kind >= NODE_NOT && n->kind <= NODE_X_STRONG) {
+      if (!WORK_PUSH(parents, a, (Frame){.node = n}))
+        break;
+      n = n->arg;
+      continue;
+    }
+    if (n->kind == NODE_NEXT_N || n->kind == NODE_G_RANGE ||
+        n->kind == NODE_F_RANGE) {
+      BoundExpansion *b = ARENA_ALLOC(a, BoundExpansion);
+      if (!b || !start_bound(spec, n, env, depth, b))
+        break;
+      if (b->lo <= b->hi) {
+        if (!WORK_PUSH(parents, a, (Frame){.node = n, .bound = b}))
+          break;
+        n = n->kind == NODE_NEXT_N ? n->rhs : n->qbody;
+        continue;
+      }
+      bool conj = n->kind == NODE_G_RANGE;
+      result = conj ? node_true(a) : node_false(a);
+      if (result)
+        result =
+            with_bounded(a, result, n, conj ? BOUNDED_G_RANGE : BOUNDED_F_RANGE,
+                         b->lo, b->hi, nullptr);
+    } else {
+      result = expand_node_impl(spec, n, env, ok, depth);
+    }
+    for (;;) {
+      result = record_expansion(spec, n, env, ok, result);
+      if (!result || !parents.count)
+        return result;
+      Frame *f = &WORK_TOP(parents);
+      n = f->node;
+      if (n->kind == NODE_NEXT_N || n->kind == NODE_G_RANGE ||
+          n->kind == NODE_F_RANGE) {
+        bool again = false;
+        result = finish_bound(a, n, env->identity, f->bound, result, &again);
+        if (result && again) {
+          n = n->qbody;
+          break;
+        }
+        --parents.count;
+        continue;
+      }
+      if (formula_arity(n->kind) == 2 && !f->left) {
+        f->left = result;
+        n = n->rhs;
+        break;
+      }
+      Node *op = ARENA_ALLOC(a, Node);
+      if (!op) {
+        *ok = false;
+        return nullptr;
+      }
+      op->kind = n->kind;
+      if (f->left) {
+        op->lhs = f->left;
+        op->rhs = result;
+      } else {
+        op->arg = result;
+      }
+      result = op;
+      --parents.count;
+    }
+  }
+  *ok = false;
+  return nullptr;
+}
+
 static Node *expand_node_impl(TlsfSpec *spec, const Node *n, const Env *env,
                               bool *ok, int depth) {
   Env lexical = declaration_env(env);
   if (!*ok || !n)
     return nullptr;
   Arena *a = spec->arena;
-  if (depth > MAX_DEPTH) {
+  if (depth > MAX_EXPANSION_DEPTH) {
     fprintf(tlsf_diagnostic_stream(), "expand: recursion too deep\n");
     *ok = false;
     return nullptr;
   }
-
-#define XUNARY(ctor)                                                           \
-  do {                                                                         \
-    Node *x = expand_node(spec, n->arg, env, ok, depth);                       \
-    if (!*ok)                                                                  \
-      return nullptr;                                                          \
-    return ctor(a, x);                                                         \
-  } while (0)
-#define XBINARY(ctor)                                                          \
-  do {                                                                         \
-    Node *l = expand_node(spec, n->lhs, env, ok, depth);                       \
-    if (!*ok)                                                                  \
-      return nullptr;                                                          \
-    Node *r = expand_node(spec, n->rhs, env, ok, depth);                       \
-    if (!*ok)                                                                  \
-      return nullptr;                                                          \
-    return ctor(a, l, r);                                                      \
-  } while (0)
 
   switch (n->kind) {
   case NODE_TRUE:
@@ -1766,34 +1992,6 @@ static Node *expand_node_impl(TlsfSpec *spec, const Node *n, const Env *env,
     atom->resolved_signal = true;
     return atom;
   }
-
-  case NODE_NOT:
-    XUNARY(node_not);
-  case NODE_AND:
-    XBINARY(node_and);
-  case NODE_OR:
-    XBINARY(node_or);
-  case NODE_IMPL:
-    XBINARY(node_impl);
-  case NODE_EQUIV:
-    XBINARY(node_equiv);
-
-  case NODE_X:
-    XUNARY(node_x);
-  case NODE_X_STRONG:
-    XUNARY(node_x_strong);
-  case NODE_F:
-    XUNARY(node_f);
-  case NODE_G:
-    XUNARY(node_g);
-  case NODE_U:
-    XBINARY(node_u);
-  case NODE_R:
-    XBINARY(node_r);
-  case NODE_W:
-    XBINARY(node_w);
-  case NODE_M:
-    XBINARY(node_m);
 
   // Formula-level (in)equality.  `bus == LABEL` (LABEL an enum label) becomes a
   // positional bit match against the label's pattern; otherwise it is a plain
@@ -1921,100 +2119,6 @@ static Node *expand_node_impl(TlsfSpec *spec, const Node *n, const Env *env,
   case NODE_EXISTS:
     return expand_quantifier(spec, n, env, ok, depth);
 
-  case NODE_NEXT_N: {
-    // X[count] body  ==  count-fold application of X to the expanded body.
-    int64_t count;
-    if (!eval_int(spec, n->lhs, env, &count, depth)) {
-      *ok = false;
-      return nullptr;
-    }
-    if (count < 0) {
-      fprintf(tlsf_diagnostic_stream(), "expand: negative count in X[...]\n");
-      *ok = false;
-      return nullptr;
-    }
-    Node *expanded_body = expand_node(spec, n->rhs, env, ok, depth);
-    if (!*ok)
-      return nullptr;
-    Node *body = expanded_body;
-    for (int64_t i = 0; i < count; i++) {
-      body = n->bounded.strong ? node_x_strong(a, body) : node_x(a, body);
-      if (!body)
-        return nullptr;
-    }
-    return with_bounded(a, body, n, BOUNDED_NEXT, count, count, expanded_body);
-  }
-
-  case NODE_G_RANGE:
-  case NODE_F_RANGE: {
-    // G[lo:hi] b == AND_{k=lo..hi} X^k b ;  F[lo:hi] b == OR_{k=lo..hi} X^k b.
-    int64_t lo, hi;
-    if (!eval_int(spec, n->qlo, env, &lo, depth) ||
-        !eval_int(spec, n->qhi, env, &hi, depth)) {
-      *ok = false;
-      return nullptr;
-    }
-    if (lo < 0 || hi < 0) {
-      fprintf(tlsf_diagnostic_stream(),
-              "expand: negative bound in G[..]/F[..]\n");
-      *ok = false;
-      return nullptr;
-    }
-    bool conj = (n->kind == NODE_G_RANGE);
-    if (env->identity && lo <= hi) {
-      // §4.8 literally: X^lo (b op X(b op ... X b)), right-associated.
-      // Both weak/strong variants retain their next constructor at every step.
-      Node *acc = expand_node(spec, n->qbody, env, ok, depth);
-      if (!*ok)
-        return nullptr;
-      for (int64_t k = hi; k > lo; k--) {
-        Node *next = n->bounded.strong ? node_x_strong(a, acc) : node_x(a, acc);
-        Node *body = expand_node(spec, n->qbody, env, ok, depth);
-        if (!next || !*ok)
-          return nullptr;
-        acc = conj ? node_and(a, body, next) : node_or(a, body, next);
-        if (!acc)
-          return nullptr;
-      }
-      for (int64_t k = 0; k < lo; k++) {
-        acc = n->bounded.strong ? node_x_strong(a, acc) : node_x(a, acc);
-        if (!acc)
-          return nullptr;
-      }
-      return acc;
-    }
-    Node *acc = nullptr;
-    Node *meta_body = nullptr;
-    for (int64_t k = lo; k <= hi; k++) {
-      // Expand the body afresh each step: the copies must not alias (later
-      // passes such as the Mealy/Moore signal wrap mutate nodes in place).
-      Node *body = expand_node(spec, n->qbody, env, ok, depth);
-      if (!*ok)
-        return nullptr;
-      if (!meta_body)
-        meta_body = body;
-      for (int64_t i = 0; i < k; i++) {
-        body = n->bounded.strong ? node_x_strong(a, body) : node_x(a, body);
-        if (!body)
-          return nullptr;
-      }
-      acc =
-          acc ? (conj ? node_and(a, acc, body) : node_or(a, acc, body)) : body;
-      if (!acc)
-        return nullptr;
-      if (k == INT64_MAX)
-        break;
-    }
-    // Empty range (lo > hi): empty conjunction is true, empty disjunction
-    // false.
-    if (!acc)
-      acc = conj ? node_true(a) : node_false(a);
-    if (!acc)
-      return nullptr;
-    return with_bounded(a, acc, n, conj ? BOUNDED_G_RANGE : BOUNDED_F_RANGE, lo,
-                        hi, meta_body);
-  }
-
   // Definition guard: evaluate the condition, expand the chosen branch.
   case NODE_ITE: {
     Node *branch;
@@ -2052,8 +2156,6 @@ static Node *expand_node_impl(TlsfSpec *spec, const Node *n, const Env *env,
     *ok = false;
     return nullptr;
   }
-#undef XUNARY
-#undef XBINARY
 }
 
 // ===========================================================================
@@ -2160,87 +2262,31 @@ typedef struct {
   bool value_capture;
 } SourceIds;
 
-static void assign_node_ids(Node *n, SourceIds *ids, unsigned depth) {
+static WalkAction assign_node_id(const Node *node, void *ctx) {
+  SourceIds *ids = ctx;
+  Node *n = (Node *)node;
   if (ids->arena->failed ||
-      (ids->value_capture && !arena_check_budget(ids->arena, 0)) || !n ||
-      n->source_id)
-    return;
-  if (ids->value_capture && depth >= MAX_DEPTH) {
-    arena_mark_failed(ids->arena);
-    return;
-  }
+      (ids->value_capture && !arena_check_budget(ids->arena, 0)))
+    return WALK_STOP;
+  if (n->source_id)
+    return WALK_SKIP;
   SourceIdChange *change = ARENA_ALLOC(ids->arena, SourceIdChange);
   if (!change)
-    return;
+    return WALK_STOP;
   *change = (SourceIdChange){.node = n, .next = ids->changes};
   ids->changes = change;
   n->source_id = ids->next++;
-  switch (n->kind) {
-  case NODE_TRUE:
-  case NODE_FALSE:
-  case NODE_INT:
-  case NODE_AP:
-  case NODE_INT_VAR:
-  case NODE_SIZEOF:
-    return;
-  case NODE_NOT:
-  case NODE_X:
-  case NODE_X_STRONG:
-  case NODE_F:
-  case NODE_G:
-  case NODE_INT_NEG:
-  case NODE_SET_SIZE:
-  case NODE_SET_MIN:
-  case NODE_SET_MAX:
-    assign_node_ids(n->arg, ids, depth + 1);
-    return;
-  case NODE_BUS_INDEX:
-    assign_node_ids(n->bus_index, ids, depth + 1);
-    return;
-  case NODE_DEF_CALL:
-  case NODE_PATTERN:
-    for (uint16_t i = 0; i < n->call_argc && !ids->arena->failed; i++)
-      assign_node_ids(n->call_args[i], ids, depth + 1);
-    return;
-  case NODE_ITE:
-    assign_node_ids(n->if_cond, ids, depth + 1);
-    assign_node_ids(n->if_then, ids, depth + 1);
-    assign_node_ids(n->if_else, ids, depth + 1);
-    return;
-  case NODE_FORALL:
-  case NODE_EXISTS:
-  case NODE_SUM:
-  case NODE_PRODUCT:
-  case NODE_SET_BIG_UNION:
-  case NODE_SET_BIG_INTER:
-  case NODE_G_RANGE:
-  case NODE_F_RANGE:
-    assign_node_ids(n->qlo, ids, depth + 1);
-    assign_node_ids(n->qhi, ids, depth + 1);
-    if (n->kind != NODE_G_RANGE && n->kind != NODE_F_RANGE)
-      assign_node_ids(n->qset, ids, depth + 1);
-    assign_node_ids(n->qbody, ids, depth + 1);
-    return;
-  case NODE_SET:
-  case NODE_SET_ENUM:
-    for (uint16_t i = 0; i < n->set_size && !ids->arena->failed; i++)
-      assign_node_ids(n->set_elems[i], ids, depth + 1);
-    return;
-  default:
-    assign_node_ids(n->lhs, ids, depth + 1);
-    assign_node_ids(n->rhs, ids, depth + 1);
-    return;
-  }
+  return WALK_CHILDREN;
 }
 
 static void assign_source_ids(TlsfSpec *spec, SourceIds *ids) {
   for (uint16_t i = 0; i < spec->def_count && !ids->arena->failed; i++)
-    assign_node_ids(spec->defs[i].body, ids, 0);
+    ast_preorder(ids->arena, spec->defs[i].body, assign_node_id, ids);
   FormulaList *lists[] = {&spec->initially, &spec->preset, &spec->require,
                           &spec->assert_,   &spec->assume, &spec->guarantee};
   for (size_t k = 0; k < sizeof lists / sizeof *lists; k++)
     for (uint32_t i = 0; i < lists[k]->count && !ids->arena->failed; i++)
-      assign_node_ids(lists[k]->formulas[i], ids, 0);
+      ast_preorder(ids->arena, lists[k]->formulas[i], assign_node_id, ids);
 }
 
 static int explode_signals(TlsfSpec *spec, bool is_output) {

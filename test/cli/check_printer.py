@@ -143,7 +143,7 @@ def fixture_outputs(build):
 
 if args[0] == "--corpus":
     failures = 0
-    for name, expected in (("tlsf-selection-2026", 1586), ("tlsf-fin-selection-2026", 632)):
+    for name, expected in (("tlsf-selection-2026", 1586), ("tlsf-fin-selection-2026", 748)):
         for flags in ([], ["--weak-simplify"], ["--no-weak-until"],
                       ["--no-finally", "--no-globally"]):
             failures += files(Path(args[1]) / name, flags, False, expected)

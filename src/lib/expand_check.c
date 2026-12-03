@@ -1,5 +1,7 @@
 #include "expand_check.h"
 #include "arena_budget.h"
+#include "node_pool.h"
+#include "work_stack.h"
 #include "diagnostic.h"
 #include <string.h>
 
@@ -93,82 +95,123 @@ static bool type_error(Check *c, const char *detail, const char *name) {
 }
 
 static bool need(Check *c, Type *t, unsigned mask, const char *detail) {
-  t = root(t);
-  if (!c->ok || !t)
-    return false;
-  if (!(t->mask & mask))
-    return type_error(c, detail, nullptr);
-  if (t->mask != (t->mask & mask) && !t->instance)
-    c->revision++;
-  t->mask &= mask;
-  if (t->mask == T_BOOL && !t->checking_boolean) {
-    t->checking_boolean = true;
-    if (t->logical_left && !need(c, t->logical_left, T_BOOL, detail))
+  typedef struct {
+    Type *type;
+    bool leave;
+  } Constraint;
+  WORK_STACK(Constraint, pending);
+  for (;;) {
+    t = root(t);
+    if (!c->ok || !t)
       return false;
-    if (t->logical_right && !need(c, t->logical_right, T_BOOL, detail))
-      return false;
-    t->checking_boolean = false;
+    if (!(t->mask & mask))
+      return type_error(c, detail, nullptr);
+    if (t->mask != (t->mask & mask) && !t->instance)
+      c->revision++;
+    t->mask &= mask;
+    if (t->mask == T_BOOL && !t->checking_boolean &&
+        (t->logical_left || t->logical_right)) {
+      mask = T_BOOL;
+      t->checking_boolean = true;
+      if (!WORK_PUSH(pending, c->arena, (Constraint){t, true}) ||
+          (t->logical_right &&
+           !WORK_PUSH(pending, c->arena,
+                      (Constraint){t->logical_right, false})) ||
+          (t->logical_left &&
+           !WORK_PUSH(pending, c->arena, (Constraint){t->logical_left, false})))
+        return false;
+    }
+    while (pending.count && WORK_TOP(pending).leave)
+      WORK_POP(pending).type->checking_boolean = false;
+    if (!pending.count)
+      return true;
+    t = WORK_POP(pending).type;
   }
-  return true;
 }
 
-// Once a copied constraint becomes part of a declaration/call, changes to it
-// must participate in convergence. Logical dependencies may share/cycle.
-static void retain(Type *t) {
-  t = root(t);
-  if (!t || !t->instance)
-    return;
-  t->instance = false;
-  retain(t->element);
-  retain(t->logical_left);
-  retain(t->logical_right);
+// Logical dependencies may share or cycle. Mark before visiting children.
+static void retain(Check *c, Type *t) {
+  WORK_STACK(Type *, pending);
+  for (;;) {
+    t = root(t);
+    if (t && t->instance) {
+      t->instance = false;
+      if ((t->logical_right &&
+           !WORK_PUSH(pending, c->arena, t->logical_right)) ||
+          (t->logical_left && !WORK_PUSH(pending, c->arena, t->logical_left)))
+        return;
+      t = t->element;
+      continue;
+    }
+    if (!pending.count)
+      return;
+    t = WORK_POP(pending);
+  }
 }
 
 static bool unify(Check *c, Type *a, Type *b) {
-  a = root(a);
-  b = root(b);
-  if (!c->ok || !a || !b)
-    return false;
-  if (a == b)
-    return true;
-  // Keep persistent roots stable when applying a fresh signature instance.
-  if (a->instance && !b->instance) {
-    Type *swap = a;
-    a = b;
-    b = swap;
+  typedef struct {
+    Type *left, *right;
+  } Pair;
+  WORK_STACK(Pair, parents);
+  for (;;) {
+    a = root(a);
+    b = root(b);
+    if (!c->ok || !a || !b)
+      return false;
+    if (a == b)
+      goto finished;
+    // Keep persistent roots stable when applying a fresh signature instance.
+    if (a->instance && !b->instance) {
+      Type *swap = a;
+      a = b;
+      b = swap;
+    }
+    unsigned mask = a->mask & b->mask;
+    if (!mask)
+      return type_error(c, "incompatible expression categories", nullptr);
+    if (!a->instance &&
+        (!b->instance || a->mask != mask || (!a->element && b->element) ||
+         (!a->logical_left && !a->logical_right &&
+          (b->logical_left || b->logical_right))))
+      c->revision++;
+    a->mask = mask;
+    if (mask == T_BOOL && (!need(c, a, T_BOOL, "guard must be boolean") ||
+                           !need(c, b, T_BOOL, "guard must be boolean")))
+      return false;
+    if (a->element && b->element) {
+      if (!WORK_PUSH(parents, c->arena, (Pair){a, b}))
+        return false;
+      a = a->element;
+      b = b->element;
+      continue;
+    }
+  merge:
+    if (!a->element)
+      a->element = b->element;
+    if (!a->logical_left && !a->logical_right) {
+      a->logical_left = b->logical_left;
+      a->logical_right = b->logical_right;
+    }
+    // Reject recursive set types, e.g. a function required to return both x
+    // and {x}. All actual TLSF set types are finite (§4.3).
+    for (Type *e = a->element; e; e = root(e)->element)
+      if (root(e) == b || root(e) == a)
+        return type_error(c, "recursive set type", nullptr);
+    if (!a->instance) {
+      retain(c, a->element);
+      retain(c, a->logical_left);
+      retain(c, a->logical_right);
+    }
+    b->link = a;
+  finished:
+    if (!parents.count)
+      return !c->arena->failed;
+    Pair pair = WORK_POP(parents);
+    a = pair.left;
+    b = pair.right;
+    goto merge;
   }
-  unsigned mask = a->mask & b->mask;
-  if (!mask)
-    return type_error(c, "incompatible expression categories", nullptr);
-  if (!a->instance &&
-      (!b->instance || a->mask != mask || (!a->element && b->element) ||
-       (!a->logical_left && !a->logical_right &&
-        (b->logical_left || b->logical_right))))
-    c->revision++;
-  a->mask = mask;
-  if (mask == T_BOOL && (!need(c, a, T_BOOL, "guard must be boolean") ||
-                         !need(c, b, T_BOOL, "guard must be boolean")))
-    return false;
-  if (a->element && b->element && !unify(c, a->element, b->element))
-    return false;
-  if (!a->element)
-    a->element = b->element;
-  if (!a->logical_left && !a->logical_right) {
-    a->logical_left = b->logical_left;
-    a->logical_right = b->logical_right;
-  }
-  // Reject recursive set types, e.g. a function required to return both x
-  // and {x}. All actual TLSF set types are finite (§4.3).
-  for (Type *e = a->element; e; e = root(e)->element)
-    if (root(e) == b || root(e) == a)
-      return type_error(c, "recursive set type", nullptr);
-  if (!a->instance) {
-    retain(a->element);
-    retain(a->logical_left);
-    retain(a->logical_right);
-  }
-  b->link = a;
-  return true;
 }
 
 static Type *element(Check *c, Type *set) {
@@ -200,20 +243,27 @@ static Type *logical(Check *c, Type *a, Type *b) {
 // Boolean expressions and signals embed into LTL (§4.3). This join is for
 // expression results (set elements/guard branches), not identifier rebinding.
 static Type *join(Check *c, Type *a, Type *b) {
-  a = root(a);
-  b = root(b);
-  if (!c->ok || !a || !b)
-    return nullptr;
-  if ((a->mask & ~T_FORMULA) == 0 && (b->mask & ~T_FORMULA) == 0)
-    return logical(c, a, b);
-  if (a->mask == T_SET && b->mask == T_SET) {
-    Type *t = type_new(c, T_SET);
-    Type *e = join(c, element(c, a), element(c, b));
-    if (t)
-      t->element = e;
-    return t;
+  Type *result, **slot = &result;
+  for (;;) {
+    a = root(a);
+    b = root(b);
+    if (!c->ok || !a || !b)
+      return nullptr;
+    if (a->mask == T_SET && b->mask == T_SET) {
+      *slot = type_new(c, T_SET);
+      if (!*slot)
+        return nullptr;
+      slot = &(*slot)->element;
+      b = element(c, b);
+      a = element(c, a);
+      continue;
+    }
+    if (!((a->mask | b->mask) & ~(unsigned)T_FORMULA))
+      *slot = logical(c, a, b);
+    else
+      *slot = unify(c, a, b) ? a : nullptr;
+    return result;
   }
-  return unify(c, a, b) ? a : nullptr;
 }
 
 static const SignalDecl *signal(const TlsfSpec *s, const char *name) {
@@ -257,28 +307,33 @@ static Type *local(const Scope *scope, const char *name) {
 // environment. Never derive widths from category unification, domains or a
 // shadowed name. Computed/selected bus values are checked during expansion.
 static const SignalDecl *static_bus(const Check *c, const Node *n,
-                                    const Scope *scope, unsigned depth) {
-  if (!n || n->kind != NODE_AP || local(scope, n->name) || depth > 2000)
-    return nullptr;
-  const SignalDecl *sig = signal(c->spec, n->name);
-  if (sig)
-    return sig->is_bus ? sig : nullptr;
-  for (uint16_t i = 0; i < c->spec->def_count; i++) {
-    const DefDecl *d = &c->spec->defs[i];
-    if (d->name == n->name && !d->param_count)
-      return static_bus(c, d->body, nullptr, depth + 1);
+                                    const Scope *scope) {
+  // Every alias step follows a nullary definition. One more than the
+  // declaration count would revisit a definition.
+  for (unsigned i = 0; i <= c->spec->def_count; ++i) {
+    if (!n || n->kind != NODE_AP || local(scope, n->name))
+      return nullptr;
+    const SignalDecl *sig = signal(c->spec, n->name);
+    if (sig)
+      return sig->is_bus ? sig : nullptr;
+    const Node *body = nullptr;
+    for (uint16_t j = 0; j < c->spec->def_count; ++j) {
+      const DefDecl *d = &c->spec->defs[j];
+      if (d->name == n->name && !d->param_count) {
+        body = d->body;
+        break;
+      }
+    }
+    n = body;
+    scope = nullptr;
   }
   return nullptr;
 }
 
-static Type *infer(Check *, const Node *, const Scope *, unsigned);
-
 // Calls constrain a fresh copy of the declaration's type graph. Never unify
 // a recursive actual with the caller's formal: f(x) -> f({x}) need not imply
 // type(x) = Set(type(x)). Result/argument sharing is preserved within a copy.
-static Type *application(Check *c, const DefDecl *d, Type **args,
-                         unsigned depth) {
-  (void)depth;
+static Type *application(Check *c, const DefDecl *d, Type **args) {
   if (!c->ok)
     return nullptr;
   const Signature *signature = &c->signatures[d - c->spec->defs];
@@ -294,39 +349,42 @@ static Type *application(Check *c, const DefDecl *d, Type **args,
   return call->result;
 }
 
-typedef struct TypeCopy {
-  Type *source, *copy;
-  struct TypeCopy *next;
-} TypeCopy;
-
-static Type *copy_type(Check *c, Type *source, TypeCopy **copies,
-                       unsigned depth) {
-  source = root(source);
-  if (!source || !c->ok)
-    return nullptr;
-  if (depth > 2000) {
-    type_error(c, "type inference recursion too deep", nullptr);
-    return nullptr;
+static Type *copy_type(Check *c, Type *source, NodeMemo *copies) {
+  typedef struct {
+    Type *source;
+    Type **slot;
+  } Edge;
+  WORK_STACK(Edge, pending);
+  Type *result = nullptr;
+  Edge edge = {source, &result};
+  for (;;) {
+    Type *src = root(edge.source);
+    if (src) {
+      Type *t = (Type *)node_memo_get(copies, (uintptr_t)src);
+      if (!t) {
+        t = type_new(c, src->mask);
+        if (!t)
+          return nullptr;
+        t->instance = true;
+        t->mask = src->mask;
+        node_memo_put(c->arena, copies, (uintptr_t)src, (uintptr_t)t);
+        if (arena_failed(c->arena) ||
+            (src->logical_right &&
+             !WORK_PUSH(pending, c->arena,
+                        (Edge){src->logical_right, &t->logical_right})) ||
+            (src->logical_left &&
+             !WORK_PUSH(pending, c->arena,
+                        (Edge){src->logical_left, &t->logical_left})) ||
+            (src->element &&
+             !WORK_PUSH(pending, c->arena, (Edge){src->element, &t->element})))
+          return nullptr;
+      }
+      *edge.slot = t;
+    }
+    if (!pending.count)
+      return result;
+    edge = WORK_POP(pending);
   }
-  for (TypeCopy *copy = *copies; copy; copy = copy->next)
-    if (copy->source == source)
-      return copy->copy;
-  TypeCopy *copy = ARENA_ALLOC(c->arena, TypeCopy);
-  Type *t = type_new(c, source->mask);
-  if (!copy || !t) {
-    c->ok = false;
-    return nullptr;
-  }
-  *copy = (TypeCopy){source, t, *copies};
-  *copies = copy;
-  t->instance = true;
-  // type_new supplies embedding for literals; a scheme's narrowed mask must
-  // be copied exactly (in particular a boolean-only guard constraint).
-  t->mask = source->mask;
-  t->element = copy_type(c, source->element, copies, depth + 1);
-  t->logical_left = copy_type(c, source->logical_left, copies, depth + 1);
-  t->logical_right = copy_type(c, source->logical_right, copies, depth + 1);
-  return t;
 }
 
 static bool solve_applications(Check *c) {
@@ -334,10 +392,12 @@ static bool solve_applications(Check *c) {
   // Reinstantiate until stable; match expansion's 2000-level termination
   // guard instead of assuming that arbitrary polymorphic recursion terminates.
   for (unsigned iteration = 0; iteration <= 2000 && c->ok; iteration++) {
+    if (arena_failed(c->arena))
+      return false;
     size_t before = c->revision;
     for (Application *call = c->applications; call && c->ok;
          call = call->next) {
-      TypeCopy *copies = nullptr;
+      NodeMemo copies = {0};
       const Signature *s = call->signature;
       // Copy the whole scheme before unifying: actuals may occur in a recursive
       // declaration's own graph, and must not affect this copy halfway through.
@@ -345,8 +405,11 @@ static bool solve_applications(Check *c) {
       if (!args)
         return false;
       for (uint16_t i = 0; i < s->def->param_count; i++)
-        args[i] = copy_type(c, s->args[i], &copies, 0);
-      Type *result = copy_type(c, s->result, &copies, 0);
+        args[i] = copy_type(c, s->args[i], &copies);
+      Type *result = copy_type(c, s->result, &copies);
+      node_memo_free(&copies);
+      if (arena_failed(c->arena))
+        return false;
       for (uint16_t i = 0; i < s->def->param_count && c->ok; i++)
         unify(c, args[i], call->args[i]);
       unify(c, result, call->result);
@@ -358,8 +421,7 @@ static bool solve_applications(Check *c) {
                : false;
 }
 
-static Type *identifier(Check *c, const char *name, const Scope *scope,
-                        unsigned depth) {
+static Type *identifier(Check *c, const char *name, const Scope *scope) {
   Type *t = local(scope, name);
   if (t)
     return t;
@@ -372,7 +434,7 @@ static Type *identifier(Check *c, const char *name, const Scope *scope,
       return type_new(c, T_NUM);
   for (uint16_t i = 0; i < s->def_count; i++)
     if (s->defs[i].name == name && !s->defs[i].param_count)
-      return application(c, &s->defs[i], nullptr, depth + 1);
+      return application(c, &s->defs[i], nullptr);
   if (declared(s, name)) {
     type_error(c,
                "enum labels are only allowed in bus comparisons; "
@@ -389,284 +451,372 @@ static Type *identifier(Check *c, const char *name, const Scope *scope,
 
 static bool pattern_scope(Check *c, const Node *n, const Scope **scope,
                           const Scope *outer) {
-  if (!n || !c->ok)
-    return false;
-  if (n->kind == NODE_AP) {
-    if (!strcmp(n->name, "_"))
-      return true;
-    if (!fresh(c, n->name))
+  WORK_STACK(const Node *, pending);
+  for (;;) {
+    if (!n || !c->ok)
       return false;
-    if (local(outer, n->name))
-      return type_error(c, "pattern identifier is not fresh", n->name);
-    // Repeated pattern identifiers retain the existing syntactic match rule.
-    if (local(*scope, n->name))
-      return true;
-    Scope *entry = ARENA_ALLOC(c->arena, Scope);
-    if (!entry) {
-      c->ok = false;
-      return false;
+    if (n->kind == NODE_AP) {
+      if (!strcmp(n->name, "_"))
+        goto done;
+      if (!fresh(c, n->name))
+        return false;
+      if (local(outer, n->name))
+        return type_error(c, "pattern identifier is not fresh", n->name);
+      // Repeated pattern identifiers retain the existing syntactic match rule.
+      if (local(*scope, n->name))
+        goto done;
+      Scope *entry = ARENA_ALLOC(c->arena, Scope);
+      if (!entry) {
+        c->ok = false;
+        return false;
+      }
+      *entry = (Scope){n->name, type_new(c, T_FORMULA), *scope};
+      *scope = entry;
+      goto done;
     }
-    *entry = (Scope){n->name, type_new(c, T_FORMULA), *scope};
-    *scope = entry;
-    return c->ok;
-  }
-  switch (n->kind) {
-  case NODE_TRUE:
-  case NODE_FALSE:
-    return true;
-  case NODE_NOT:
-  case NODE_X:
-  case NODE_X_STRONG:
-  case NODE_F:
-  case NODE_G:
-    return pattern_scope(c, n->arg, scope, outer);
-  case NODE_AND:
-  case NODE_OR:
-  case NODE_IMPL:
-  case NODE_EQUIV:
-  case NODE_U:
-  case NODE_R:
-  case NODE_W:
-  case NODE_M:
-    return pattern_scope(c, n->lhs, scope, outer) &&
-           pattern_scope(c, n->rhs, scope, outer);
-  default:
-    return type_error(c, "invalid pattern or non-fresh pattern identifier",
-                      nullptr);
+    switch (n->kind) {
+    case NODE_TRUE:
+    case NODE_FALSE:
+      goto done;
+    case NODE_NOT:
+    case NODE_X:
+    case NODE_X_STRONG:
+    case NODE_F:
+    case NODE_G:
+      n = n->arg;
+      continue;
+    case NODE_AND:
+    case NODE_OR:
+    case NODE_IMPL:
+    case NODE_EQUIV:
+    case NODE_U:
+    case NODE_R:
+    case NODE_W:
+    case NODE_M:
+      if (!WORK_PUSH(pending, c->arena, n->rhs))
+        return false;
+      n = n->lhs;
+      continue;
+    default:
+      return type_error(c, "invalid pattern or non-fresh pattern identifier",
+                        nullptr);
+    }
+  done:
+    if (!pending.count || !c->ok)
+      return c->ok;
+    n = WORK_POP(pending);
   }
 }
 
-static Type *infer(Check *c, const Node *n, const Scope *scope,
-                   unsigned depth) {
-  if (!n || !c->ok)
-    return nullptr;
-  if (depth > 2000) {
-    type_error(c, "type inference recursion too deep", nullptr);
-    return nullptr;
-  }
-#define INFER(child) infer(c, n->child, scope, depth + 1)
-#define REQUIRE(child, mask, message) need(c, INFER(child), mask, message)
-  switch (n->kind) {
-  case NODE_TRUE:
-  case NODE_FALSE:
-    return type_new(c, T_BOOL);
-  case NODE_INT:
-    return type_new(c, T_NUM);
-  case NODE_AP:
-  case NODE_INT_VAR:
-    return identifier(c, n->name, scope, depth + 1);
-  case NODE_SIZEOF:
-    need(c, identifier(c, n->sizeof_name, scope, depth + 1), T_BUS,
-         "SIZEOF requires a bus identifier");
-    return type_new(c, T_NUM);
-  case NODE_BUS_INDEX:
-    need(c, identifier(c, n->bus_name, scope, depth + 1), T_BUS,
-         "indexed identifier is not a bus");
-    REQUIRE(bus_index, T_NUM, "bus index must be numeric");
-    return type_new(c, T_SIGNAL);
-  case NODE_DEF_CALL: {
-    if (local(scope, n->callee)) {
-      type_error(c, "local argument is not callable", n->callee);
+typedef struct {
+  const Node *node;
+  const Scope *scope;
+  unsigned step;
+  Type *left;
+  Type **args;
+  const DefDecl *def;
+} InferFrame;
+
+static Type *infer(Check *c, const Node *node, const Scope *scope) {
+  WORK_STACK(InferFrame, stack);
+  Type *value = nullptr;
+  InferFrame next = {.node = node, .scope = scope};
+  // Every child returns in value. Keep the active lexical scope on its frame.
+  for (;;) {
+    if (!WORK_PUSH(stack, c->arena, next))
       return nullptr;
-    }
-    const DefDecl *d = nullptr;
-    for (uint16_t i = 0; i < c->spec->def_count; i++)
-      if (c->spec->defs[i].name == n->callee &&
-          c->spec->defs[i].param_count == n->call_argc)
-        d = &c->spec->defs[i];
-    if (!d) {
-      type_error(c, "undefined function or wrong argument count", n->callee);
+  resume:
+    if (!c->ok || c->arena->failed)
       return nullptr;
-    }
-    Type **args = ARENA_ALLOC_N(c->arena, Type *, n->call_argc);
-    if (!args) {
-      c->ok = false;
+    InferFrame *f = &WORK_TOP(stack);
+    const Node *n = f->node;
+    if (!n)
       return nullptr;
-    }
-    for (uint16_t i = 0; i < n->call_argc; i++)
-      args[i] = infer(c, n->call_args[i], scope, depth + 1);
-    return c->ok ? application(c, d, args, depth + 1) : nullptr;
-  }
-  case NODE_INT_NEG:
-    REQUIRE(arg, T_NUM, "arithmetic requires numbers");
-    return type_new(c, T_NUM);
-  case NODE_INT_ADD:
-  case NODE_INT_SUB:
-  case NODE_INT_MUL:
-  case NODE_INT_DIV:
-  case NODE_INT_MOD:
-    REQUIRE(lhs, T_NUM, "arithmetic requires numbers");
-    REQUIRE(rhs, T_NUM, "arithmetic requires numbers");
-    return type_new(c, T_NUM);
-  case NODE_NOT: {
-    Type *t = INFER(arg);
-    need(c, t, T_FORMULA, "logical operator requires boolean/LTL expressions");
-    return logical(c, t, nullptr);
-  }
-  case NODE_AND:
-  case NODE_OR:
-  case NODE_IMPL:
-  case NODE_EQUIV: {
-    Type *a = INFER(lhs), *b = INFER(rhs);
-    need(c, a, T_FORMULA, "logical operator requires boolean/LTL expressions");
-    need(c, b, T_FORMULA, "logical operator requires boolean/LTL expressions");
-    return logical(c, a, b);
-  }
-  case NODE_X:
-  case NODE_X_STRONG:
-  case NODE_F:
-  case NODE_G:
-    REQUIRE(arg, T_FORMULA, "temporal operator requires an LTL expression");
-    return type_new(c, T_LTL);
-  case NODE_U:
-  case NODE_R:
-  case NODE_W:
-  case NODE_M:
-    REQUIRE(lhs, T_FORMULA, "temporal operator requires an LTL expression");
-    REQUIRE(rhs, T_FORMULA, "temporal operator requires an LTL expression");
-    return type_new(c, T_LTL);
-  case NODE_CMP_EQ:
-  case NODE_CMP_NE: {
-    // §4.4: enum labels are not standalone expressions, only bus restrictions.
-    const Node *bus = nullptr;
-    const char *bits = nullptr;
-    if (n->lhs->kind == NODE_AP && !local(scope, n->lhs->name) &&
-        (bits = spec_find_enum_label(c->spec, n->lhs->name)))
-      bus = n->rhs;
-    if (!bus && n->rhs->kind == NODE_AP && !local(scope, n->rhs->name) &&
-        (bits = spec_find_enum_label(c->spec, n->rhs->name)))
-      bus = n->lhs;
-    if (bus) {
-      if (bus->kind != NODE_AP)
-        type_error(c, "enum comparison requires a bus identifier", nullptr);
-      else {
-        Type *value = infer(c, bus, scope, depth + 1);
-        if (need(c, value, T_BUS, "enum comparison requires a bus") &&
-            c->resolved_widths) {
-          // §4.4: direct declarations and lexical nullary alias chains are
-          // exact even in unused definitions and unselected branches.
-          // Type unification must not carry value widths across shadowing,
-          // recursive actuals or set operations that may remove members.
-          // Other comparisons check the actual bus during expansion.
-          const SignalDecl *sig = static_bus(c, bus, scope, 0);
-          if (sig &&
-              (size_t)sig->bus_hi - sig->bus_lo + 1 != strcspn(bits, ","))
-            type_error(c, "enum comparison width mismatch", bus->name);
+    unsigned step = f->step++;
+    scope = f->scope;
+#define VISIT_IN(child, env)                                                   \
+  do {                                                                         \
+    next = (InferFrame){.node = (child), .scope = (env)};                      \
+    goto descend;                                                              \
+  } while (0)
+#define VISIT(child) VISIT_IN(n->child, scope)
+    switch (n->kind) {
+    case NODE_TRUE:
+    case NODE_FALSE:
+      value = type_new(c, T_BOOL);
+      break;
+    case NODE_INT:
+      value = type_new(c, T_NUM);
+      break;
+    case NODE_AP:
+    case NODE_INT_VAR:
+      value = identifier(c, n->name, scope);
+      break;
+    case NODE_SIZEOF:
+      need(c, identifier(c, n->sizeof_name, scope), T_BUS,
+           "SIZEOF requires a bus identifier");
+      value = type_new(c, T_NUM);
+      break;
+    case NODE_BUS_INDEX:
+      if (!step) {
+        need(c, identifier(c, n->bus_name, scope), T_BUS,
+             "indexed identifier is not a bus");
+        VISIT(bus_index);
+      }
+      need(c, value, T_NUM, "bus index must be numeric");
+      value = type_new(c, T_SIGNAL);
+      break;
+    case NODE_DEF_CALL:
+      if (!step) {
+        if (local(scope, n->callee)) {
+          type_error(c, "local argument is not callable", n->callee);
+          return nullptr;
+        }
+        for (uint16_t i = 0; i < c->spec->def_count; i++)
+          if (c->spec->defs[i].name == n->callee &&
+              c->spec->defs[i].param_count == n->call_argc)
+            f->def = &c->spec->defs[i];
+        if (!f->def) {
+          type_error(c, "undefined function or wrong argument count",
+                     n->callee);
+          return nullptr;
+        }
+        f->args = ARENA_ALLOC_N(c->arena, Type *, n->call_argc);
+        if (!f->args)
+          return nullptr;
+      } else {
+        f->args[step - 1] = value;
+      }
+      if (step < n->call_argc)
+        VISIT(call_args[step]);
+      value = application(c, f->def, f->args);
+      break;
+    case NODE_NOT:
+    case NODE_AND:
+    case NODE_OR:
+    case NODE_IMPL:
+    case NODE_EQUIV:
+      if (!step)
+        VISIT(arg);
+      if (n->kind != NODE_NOT && step == 1) {
+        f->left = value;
+        VISIT(rhs);
+      }
+      if (f->left)
+        need(c, f->left, T_FORMULA,
+             "logical operator requires boolean/LTL expressions");
+      need(c, value, T_FORMULA,
+           "logical operator requires boolean/LTL expressions");
+      value = f->left ? logical(c, f->left, value) : logical(c, value, nullptr);
+      break;
+    case NODE_CMP_EQ:
+    case NODE_CMP_NE:
+      if (!step) {
+        const Node *bus = nullptr;
+        const char *bits = nullptr;
+        if (n->lhs->kind == NODE_AP && !local(scope, n->lhs->name) &&
+            (bits = spec_find_enum_label(c->spec, n->lhs->name)))
+          bus = n->rhs;
+        else if (n->rhs->kind == NODE_AP && !local(scope, n->rhs->name) &&
+                 (bits = spec_find_enum_label(c->spec, n->rhs->name)))
+          bus = n->lhs;
+        if (bus) {
+          if (bus->kind != NODE_AP)
+            type_error(c, "enum comparison requires a bus identifier", nullptr);
+          else if (need(c, identifier(c, bus->name, scope), T_BUS,
+                        "enum comparison requires a bus") &&
+                   c->resolved_widths) {
+            const SignalDecl *sig = static_bus(c, bus, scope);
+            if (sig &&
+                (size_t)sig->bus_hi - sig->bus_lo + 1 != strcspn(bits, ","))
+              type_error(c, "enum comparison width mismatch", bus->name);
+          }
+          value = type_new(c, T_LTL);
+          break;
         }
       }
-      return type_new(c, T_LTL);
+      [[fallthrough]];
+    case NODE_INT_NEG:
+    case NODE_INT_ADD:
+    case NODE_INT_SUB:
+    case NODE_INT_MUL:
+    case NODE_INT_DIV:
+    case NODE_INT_MOD:
+    case NODE_CMP_LT:
+    case NODE_CMP_LE:
+    case NODE_CMP_GT:
+    case NODE_CMP_GE:
+    case NODE_X:
+    case NODE_X_STRONG:
+    case NODE_F:
+    case NODE_G:
+    case NODE_U:
+    case NODE_R:
+    case NODE_W:
+    case NODE_M: {
+      if (!step)
+        VISIT(arg);
+      bool temporal = node_kind_is_temporal(n->kind);
+      bool comparison = n->kind >= NODE_CMP_EQ && n->kind <= NODE_CMP_GE;
+      const char *message =
+          temporal      ? "temporal operator requires an LTL expression"
+          : !comparison ? "arithmetic requires numbers"
+          : n->kind <= NODE_CMP_NE
+              ? "comparison requires numbers or a bus and enum label"
+              : "ordered comparison requires numbers";
+      need(c, value, temporal ? T_FORMULA : T_NUM, message);
+      if (step == 1 && n->kind != NODE_INT_NEG &&
+          !(temporal && formula_arity(n->kind) == 1))
+        VISIT(rhs);
+      value = type_new(c, temporal ? T_LTL : comparison ? T_BOOL : T_NUM);
+      break;
     }
-    REQUIRE(lhs, T_NUM, "comparison requires numbers or a bus and enum label");
-    REQUIRE(rhs, T_NUM, "comparison requires numbers or a bus and enum label");
-    return type_new(c, T_BOOL);
-  }
-  case NODE_CMP_LT:
-  case NODE_CMP_LE:
-  case NODE_CMP_GT:
-  case NODE_CMP_GE:
-    REQUIRE(lhs, T_NUM, "ordered comparison requires numbers");
-    REQUIRE(rhs, T_NUM, "ordered comparison requires numbers");
-    return type_new(c, T_BOOL);
-  case NODE_IN: {
-    Type *a = INFER(lhs), *b = element(c, INFER(rhs));
-    join(c, a, b);
-    return type_new(c, T_BOOL);
-  }
-  case NODE_SET_SIZE:
-    element(c, INFER(arg));
-    return type_new(c, T_NUM);
-  case NODE_SET_MIN:
-  case NODE_SET_MAX:
-    need(c, element(c, INFER(arg)), T_NUM, "MIN/MAX require numeric sets");
-    return type_new(c, T_NUM);
-  case NODE_SET:
-  case NODE_SET_ENUM: {
-    Type *t = type_new(c, T_SET), *e = nullptr;
-    for (uint16_t i = 0; i < n->set_size; i++) {
-      Type *item = infer(c, n->set_elems[i], scope, depth + 1);
-      e = e ? join(c, e, item) : item;
-      if (n->kind == NODE_SET_ENUM)
-        need(c, e, T_NUM, "set ranges require numbers");
-    }
-    if (t)
-      t->element = e ? e : type_new(c, T_ANY);
-    return t;
-  }
-  case NODE_SET_UNION:
-  case NODE_SET_INTER:
-  case NODE_SET_DIFF: {
-    Type *a = INFER(lhs), *b = INFER(rhs);
-    Type *e = join(c, element(c, a), element(c, b));
-    Type *t = type_new(c, T_SET);
-    if (t)
-      t->element = e;
-    return t;
-  }
-  case NODE_FORALL:
-  case NODE_EXISTS:
-  case NODE_SUM:
-  case NODE_PRODUCT:
-  case NODE_SET_BIG_UNION:
-  case NODE_SET_BIG_INTER: {
-    if (!fresh(c, n->qvar))
+    case NODE_IN:
+    case NODE_SET_UNION:
+    case NODE_SET_INTER:
+    case NODE_SET_DIFF:
+      if (!step)
+        VISIT(lhs);
+      if (step == 1) {
+        f->left = value;
+        VISIT(rhs);
+      }
+      if (n->kind == NODE_IN) {
+        join(c, f->left, element(c, value));
+        value = type_new(c, T_BOOL);
+      } else {
+        Type *e = join(c, element(c, f->left), element(c, value));
+        value = type_new(c, T_SET);
+        if (value)
+          value->element = e;
+      }
+      break;
+    case NODE_SET_SIZE:
+    case NODE_SET_MIN:
+    case NODE_SET_MAX:
+      if (!step)
+        VISIT(arg);
+      value = element(c, value);
+      if (n->kind != NODE_SET_SIZE)
+        need(c, value, T_NUM, "MIN/MAX require numeric sets");
+      value = type_new(c, T_NUM);
+      break;
+    case NODE_SET:
+    case NODE_SET_ENUM:
+      if (step) {
+        f->left = f->left ? join(c, f->left, value) : value;
+        if (n->kind == NODE_SET_ENUM)
+          need(c, f->left, T_NUM, "set ranges require numbers");
+      }
+      if (step < n->set_size)
+        VISIT(set_elems[step]);
+      value = type_new(c, T_SET);
+      if (value)
+        value->element = f->left ? f->left : type_new(c, T_ANY);
+      break;
+    case NODE_FORALL:
+    case NODE_EXISTS:
+    case NODE_SUM:
+    case NODE_PRODUCT:
+    case NODE_SET_BIG_UNION:
+    case NODE_SET_BIG_INTER:
+      if (!step) {
+        if (!fresh(c, n->qvar))
+          return nullptr;
+        if (n->qset) {
+          f->step++;
+          VISIT(qset);
+        }
+        VISIT(qlo);
+      }
+      if (step == 1) {
+        need(c, value, T_NUM, "numeric bound required");
+        VISIT(qhi);
+      }
+      if (step == 2) {
+        if (n->qset)
+          value = element(c, value);
+        else {
+          need(c, value, T_NUM, "numeric bound required");
+          value = type_new(c, T_NUM);
+        }
+        Type *shadowed = local(scope, n->qvar);
+        if (!value || !c->ok || (shadowed && !unify(c, shadowed, value)))
+          return nullptr;
+        Scope *child = ARENA_ALLOC(c->arena, Scope);
+        if (!child)
+          return nullptr;
+        *child = (Scope){n->qvar, value, scope};
+        VISIT_IN(n->qbody, child);
+      } else {
+        unsigned mask = n->kind == NODE_SUM || n->kind == NODE_PRODUCT ? T_NUM
+                        : n->kind == NODE_FORALL || n->kind == NODE_EXISTS
+                            ? T_FORMULA
+                            : T_SET;
+        need(c, value, mask, "big operator body has the wrong category");
+        if (mask == T_FORMULA)
+          value = logical(c, value, nullptr);
+      }
+      break;
+    case NODE_NEXT_N:
+      if (!step)
+        VISIT(lhs);
+      if (step == 1) {
+        need(c, value, T_NUM, "next count must be numeric");
+        VISIT(rhs);
+      }
+      need(c, value, T_FORMULA, "next body must be an LTL expression");
+      value = type_new(c, T_LTL);
+      break;
+    case NODE_G_RANGE:
+    case NODE_F_RANGE:
+      if (!step)
+        VISIT(qlo);
+      if (step <= 2) {
+        need(c, value, T_NUM, "temporal bound must be numeric");
+        if (step == 1)
+          VISIT(qhi);
+        VISIT(qbody);
+      }
+      need(c, value, T_FORMULA, "temporal body must be an LTL expression");
+      value = type_new(c, T_LTL);
+      break;
+    case NODE_ITE:
+      if (!step) {
+        if (n->if_cond->kind == NODE_MATCH)
+          VISIT(if_cond->lhs);
+        VISIT(if_cond);
+      }
+      if (step == 1) {
+        if (n->if_cond->kind == NODE_MATCH) {
+          need(c, value, T_FORMULA, "pattern subject must be LTL");
+          const Scope *branch = scope;
+          pattern_scope(c, n->if_cond->rhs, &branch, scope);
+          VISIT_IN(n->if_then, branch);
+        }
+        need(c, value, T_BOOL, "guard must be boolean (signals are LTL)");
+        VISIT(if_then);
+      }
+      if (step == 2) {
+        // The parser terminates a guard chain with a synthetic false.
+        if (n->if_else->kind == NODE_FALSE)
+          break;
+        f->left = value;
+        VISIT(if_else);
+      }
+      value = join(c, f->left, value);
+      break;
+    default:
+      type_error(c, "invalid expression", nullptr);
       return nullptr;
-    Type *t;
-    // §4.7: the domain is outside this binding. Parser nesting makes earlier
-    // variables visible in later bound sets of the same big operator.
-    if (n->qset)
-      t = element(c, INFER(qset));
-    else {
-      REQUIRE(qlo, T_NUM, "numeric bound required");
-      REQUIRE(qhi, T_NUM, "numeric bound required");
-      t = type_new(c, T_NUM);
     }
-    Scope child = {n->qvar, t, scope};
-    Type *shadowed = local(scope, n->qvar);
-    if (shadowed)
-      unify(c, shadowed, t);
-    Type *body = infer(c, n->qbody, &child, depth + 1);
-    unsigned mask = n->kind == NODE_SUM || n->kind == NODE_PRODUCT ? T_NUM
-                    : n->kind == NODE_FORALL || n->kind == NODE_EXISTS
-                        ? T_FORMULA
-                        : T_SET;
-    need(c, body, mask, "big operator body has the wrong category");
-    if (mask == T_FORMULA)
-      return logical(c, body, nullptr);
-    return body;
+    if (!--stack.count)
+      return value;
+    goto resume;
+  descend:;
   }
-  case NODE_NEXT_N:
-    REQUIRE(lhs, T_NUM, "next count must be numeric");
-    REQUIRE(rhs, T_FORMULA, "next body must be an LTL expression");
-    return type_new(c, T_LTL);
-  case NODE_G_RANGE:
-  case NODE_F_RANGE:
-    REQUIRE(qlo, T_NUM, "temporal bound must be numeric");
-    REQUIRE(qhi, T_NUM, "temporal bound must be numeric");
-    REQUIRE(qbody, T_FORMULA, "temporal body must be an LTL expression");
-    return type_new(c, T_LTL);
-  case NODE_ITE: {
-    const Scope *branch_scope = scope;
-    if (n->if_cond->kind == NODE_MATCH) {
-      need(c, infer(c, n->if_cond->lhs, scope, depth + 1), T_FORMULA,
-           "pattern subject must be LTL");
-      pattern_scope(c, n->if_cond->rhs, &branch_scope, scope);
-    } else
-      REQUIRE(if_cond, T_BOOL, "guard must be boolean (signals are LTL)");
-    Type *a = infer(c, n->if_then, branch_scope, depth + 1);
-    // tlsf.y encodes the end of a guard chain with a synthetic false node.
-    // It is not a declared alternative whose type participates in §4.6's
-    // same-type rule. Every actual guarded alternative is checked above.
-    if (n->if_else->kind == NODE_FALSE)
-      return a;
-    Type *b = INFER(if_else);
-    return join(c, a, b);
-  }
-  default:
-    type_error(c, "invalid expression", nullptr);
-    return nullptr;
-  }
-#undef INFER
-#undef REQUIRE
+#undef VISIT
+#undef VISIT_IN
 }
 
 // §4.5 signals must remain distinct after bus flattening in every printer and
@@ -781,24 +931,25 @@ static bool check_spec_in_arena(const TlsfSpec *spec, bool resolved_widths,
       *entry = (Scope){s->def->params[j], s->args[j], scope};
       scope = entry;
     }
-    unify(&c, s->result, infer(&c, s->def->body, scope, 0));
+    if (!unify(&c, s->result, infer(&c, s->def->body, scope)))
+      return false;
   }
   const FormulaList *lists[] = {&spec->initially, &spec->preset,
                                 &spec->require,   &spec->assert_,
                                 &spec->assume,    &spec->guarantee};
   for (size_t k = 0; k < sizeof lists / sizeof *lists && c.ok; k++)
     for (uint32_t i = 0; i < lists[k]->count && c.ok; i++)
-      need(&c, infer(&c, lists[k]->formulas[i], nullptr, 0), T_FORMULA,
+      need(&c, infer(&c, lists[k]->formulas[i], nullptr), T_FORMULA,
            "specification requires an LTL expression");
   const SignalDecl *signals[] = {spec->inputs, spec->outputs};
   uint32_t counts[] = {spec->input_count, spec->output_count};
   for (unsigned k = 0; k < 2 && c.ok; k++)
     for (uint32_t i = 0; i < counts[k] && c.ok; i++) {
       if (signals[k][i].bus_lo_expr)
-        need(&c, infer(&c, signals[k][i].bus_lo_expr, nullptr, 0), T_NUM,
+        need(&c, infer(&c, signals[k][i].bus_lo_expr, nullptr), T_NUM,
              "bus bound must be numeric");
       if (signals[k][i].bus_hi_expr)
-        need(&c, infer(&c, signals[k][i].bus_hi_expr, nullptr, 0), T_NUM,
+        need(&c, infer(&c, signals[k][i].bus_hi_expr, nullptr), T_NUM,
              "bus bound must be numeric");
     }
   return c.ok && solve_applications(&c) && !arena->failed;

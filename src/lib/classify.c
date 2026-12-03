@@ -1,6 +1,7 @@
 #include "classify.h"
 
 #include "node_pool.h"
+#include "work_stack.h"
 
 #include <assert.h>
 
@@ -10,47 +11,44 @@
 
 // F, U and M are the only liveness indicators in NNF.
 static FormulaClass classify_node(Arena *a, NodeMemo *memo, const Node *n) {
+  typedef struct {
+    const Node *node;
+    bool pending_right;
+  } Frame;
+  WORK_STACK(Frame, parents);
   if (!n)
     return FCLASS_SAFETY;
-  bool binary = false;
-  switch (n->kind) {
-  case NODE_F:
-  case NODE_U:
-  case NODE_M:
-    return FCLASS_LIVENESS;
-  case NODE_TRUE:
-  case NODE_FALSE:
-  case NODE_AP:
-  case NODE_INT:
-    return FCLASS_SAFETY;
-  case NODE_AND:
-  case NODE_OR:
-  case NODE_IMPL:
-  case NODE_EQUIV:
-  case NODE_R:
-  case NODE_W:
-    binary = true;
-    break;
-  case NODE_NOT:
-  case NODE_X:
-  case NODE_X_STRONG:
-  case NODE_G:
-    break;
-  default:
-    assert(false && "classify: unexpected high-level node (run expand first)");
-    return FCLASS_SAFETY;
+  for (;;) {
+    FormulaClass cls;
+    if (n->kind == NODE_F || n->kind == NODE_U || n->kind == NODE_M) {
+      cls = FCLASS_LIVENESS;
+    } else {
+      unsigned arity = formula_arity(n->kind);
+      if (!arity || (!formula_arity(n->arg->kind) &&
+                     (arity == 1 || !formula_arity(n->rhs->kind))))
+        cls = FCLASS_SAFETY;
+      else if (!(cls = (FormulaClass)node_memo_get(memo, (uintptr_t)n))) {
+        if (!WORK_PUSH(parents, a, (Frame){n, arity == 2}))
+          return FCLASS_UNKNOWN;
+        n = n->arg;
+        continue;
+      }
+    }
+    while (parents.count) {
+      Frame *f = &WORK_TOP(parents);
+      if (f->pending_right && cls == FCLASS_SAFETY) {
+        f->pending_right = false;
+        n = f->node->rhs;
+        break;
+      }
+      node_memo_put(a, memo, (uintptr_t)f->node, cls);
+      if (arena_failed(a))
+        return FCLASS_UNKNOWN;
+      --parents.count;
+    }
+    if (!parents.count)
+      return cls;
   }
-  // Shallow formulas cost less to inspect than to cache.
-  if (!formula_arity(n->arg->kind) && (!binary || !formula_arity(n->rhs->kind)))
-    return FCLASS_SAFETY;
-  FormulaClass cls = (FormulaClass)node_memo_get(memo, (uintptr_t)n);
-  if (!cls) {
-    cls = classify_node(a, memo, binary ? n->lhs : n->arg);
-    if (binary && cls == FCLASS_SAFETY)
-      cls = classify_node(a, memo, n->rhs);
-    node_memo_put(a, memo, (uintptr_t)n, cls);
-  }
-  return arena_failed(a) ? FCLASS_UNKNOWN : cls;
 }
 
 FormulaClass classify_formula(Arena *a, const Node *n) {

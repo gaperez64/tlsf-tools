@@ -1,6 +1,9 @@
 %{
 /* Clear freed pointers: GLR startup failure otherwise frees a stale pointer. */
 #define YYFREE(p) (free(p), (p) = nullptr)
+/* Left-associative chains reduce immediately. Pending right operands and
+ * explicit parentheses may use the full representable heap stack. */
+#define YYMAXDEPTH (YYPTRDIFF_MAXIMUM / (YYPTRDIFF_T) sizeof (yyGLRStackItem))
 /* tlsf.y — TLSF v1.1/v1.2 parser */
 #include <stdio.h>
 #include "diagnostic.h"

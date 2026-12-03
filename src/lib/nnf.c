@@ -1,3 +1,4 @@
+#include "work_stack.h"
 #include "nnf.h"
 
 #include <assert.h>
@@ -32,54 +33,81 @@ static NodeKind dual(NodeKind k, bool finite) {
   }
 }
 
-static Node *nnf_visit(NodePool *p, NodeMemo *memo, Node *n, bool positive,
-                       bool finite, bool fold, NodeKind parent) {
-  if (arena_failed(p->arena))
-    return nullptr;
-  NodeKind k = n->kind;
-  if (k == NODE_TRUE || k == NODE_FALSE)
-    return make_const(p, (k == NODE_TRUE) == positive);
-  if (k == NODE_AP) {
-    Node *atom = pool_intern(p, &(Node){.kind = NODE_AP, .name = n->name});
-    return positive ? atom : make_unary(p, NODE_NOT, atom);
-  }
-  // Aligned pointers leave distinct keys for rewrite and both NNF polarities.
-  uintptr_t key = (uintptr_t)n | (positive ? 1u : 2u);
-  Node *result = (Node *)node_memo_get(memo, key);
-  if (result)
-    return result;
-  if (k == NODE_NOT) {
-    result = nnf_visit(p, memo, n->arg, !positive, finite, fold, k);
-  } else if (fold && has_boolean_absorber(n, parent, finite)) {
-    result = make_const(p, (k == NODE_OR) == positive);
-  } else if (k == NODE_EQUIV) {
-    Node *lp = nnf_visit(p, memo, n->lhs, true, finite, fold, k);
-    Node *ln = nnf_visit(p, memo, n->lhs, false, finite, fold, k);
-    Node *rp = nnf_visit(p, memo, n->rhs, true, finite, fold, k);
-    Node *rn = nnf_visit(p, memo, n->rhs, false, finite, fold, k);
-    NodeKind inner = positive ? NODE_OR : NODE_AND;
-    Node *l = make_binary(p, inner, positive ? ln : lp, positive ? rp : rn);
-    Node *r = make_binary(p, inner, positive ? rn : rp, positive ? lp : ln);
-    result = make_binary(p, dual(inner, finite), l, r);
-  } else if (formula_arity(k) == 1) {
-    Node *arg = nnf_visit(p, memo, n->arg, positive, finite, fold, k);
-    result = make_unary(p, positive ? k : dual(k, finite), arg);
-  } else {
-    assert(formula_arity(k) == 2);
-    Node *l = nnf_visit(p, memo, n->lhs, positive != (k == NODE_IMPL), finite,
-                        fold, k);
-    Node *r = nnf_visit(p, memo, n->rhs, positive, finite, fold, k);
-    if (k == NODE_IMPL)
-      k = NODE_OR;
-    result = make_binary(p, positive ? k : dual(k, finite), l, r);
-  }
-  node_memo_put(p->arena, memo, key, (uintptr_t)result);
-  return arena_failed(p->arena) ? nullptr : result;
-}
-
 Node *nnf_cached(NodePool *p, NodeMemo *memo, Node *n, bool positive,
                  bool finite, bool fold) {
-  return nnf_visit(p, memo, n, positive, finite, fold, NODE_AP);
+  typedef struct {
+    Node *node, *args[4];
+    unsigned count;
+    bool positive;
+  } Frame;
+  WORK_STACK(Frame, parents);
+  Node *result;
+  NodeKind parent = NODE_AP;
+  for (;;) {
+    NodeKind k = n->kind;
+    uintptr_t key = (uintptr_t)n | (positive ? 1u : 2u);
+    if (k == NODE_TRUE || k == NODE_FALSE)
+      result = make_const(p, (k == NODE_TRUE) == positive);
+    else if (k == NODE_AP) {
+      Node *atom = pool_intern(p, &(Node){.kind = NODE_AP, .name = n->name});
+      result = positive ? atom : make_unary(p, NODE_NOT, atom);
+    } else if (!(result = (Node *)node_memo_get(memo, key))) {
+      if (fold && has_boolean_absorber(p->arena, n, parent, finite)) {
+        result = make_const(p, (k == NODE_OR) == positive);
+        node_memo_put(p->arena, memo, key, (uintptr_t)result);
+      } else {
+        if (arena_failed(p->arena) ||
+            !WORK_PUSH(parents, p->arena,
+                       (Frame){.node = n, .positive = positive}))
+          return nullptr;
+        parent = k;
+        positive =
+            k == NODE_EQUIV || (positive != (k == NODE_NOT || k == NODE_IMPL));
+        n = n->arg;
+        continue;
+      }
+    }
+    while (result && !arena_failed(p->arena)) {
+      if (!parents.count)
+        return result;
+      Frame *f = &WORK_TOP(parents);
+      n = f->node;
+      k = parent = n->kind;
+      positive = f->positive;
+      f->args[f->count++] = result;
+      if (k == NODE_EQUIV) {
+        // lhs+, lhs-, rhs+, rhs-, in source order.
+        if (f->count < 4) {
+          n = f->count == 1 ? n->lhs : n->rhs;
+          positive = f->count == 2;
+          break;
+        }
+        NodeKind inner = positive ? NODE_OR : NODE_AND;
+        Node **args = f->args;
+        Node *l = make_binary(p, inner, args[positive ? 1 : 0],
+                              args[positive ? 2 : 3]);
+        Node *r = make_binary(p, inner, args[positive ? 3 : 2],
+                              args[positive ? 0 : 1]);
+        result = make_binary(p, dual(inner, finite), l, r);
+      } else if (formula_arity(k) == 2) {
+        if (f->count == 1) {
+          n = n->rhs;
+          break;
+        }
+        if (k == NODE_IMPL)
+          k = NODE_OR;
+        result =
+            make_binary(p, positive ? k : dual(k, finite), f->args[0], result);
+      } else if (k != NODE_NOT) {
+        result = make_unary(p, positive ? k : dual(k, finite), result);
+      }
+      key = (uintptr_t)n | (positive ? 1u : 2u);
+      node_memo_put(p->arena, memo, key, (uintptr_t)result);
+      --parents.count;
+    }
+    if (!result || arena_failed(p->arena))
+      return nullptr;
+  }
 }
 
 Node *to_nnf(Arena *a, Node *n, bool polarity, bool finite) {

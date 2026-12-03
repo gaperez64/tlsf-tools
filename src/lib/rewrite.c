@@ -1,3 +1,4 @@
+#include "work_stack.h"
 #include "rewrite.h"
 
 #include "arena_budget.h"
@@ -182,14 +183,22 @@ static bool lacks_safety_dual(unsigned flags) {
 // Follow only the same Boolean connective, including either association.
 static bool find_operand(NodePool *p, Node *tree, Node *operand, NodeKind kind,
                          NodeMemo *seen) {
-  if (syntax_root(p, tree) == syntax_root(p, operand))
-    return true;
-  if (tree->kind != kind || node_memo_get(seen, (uintptr_t)tree) ||
-      arena_failed(p->arena))
-    return false;
-  node_memo_put(p->arena, seen, (uintptr_t)tree, 1);
-  return find_operand(p, tree->lhs, operand, kind, seen) ||
-         find_operand(p, tree->rhs, operand, kind, seen);
+  WORK_STACK(Node *, pending);
+  Node *target = syntax_root(p, operand);
+  for (;;) {
+    if (syntax_root(p, tree) == target)
+      return true;
+    if (tree->kind == kind && !node_memo_get(seen, (uintptr_t)tree)) {
+      node_memo_put(p->arena, seen, (uintptr_t)tree, 1);
+      if (arena_failed(p->arena) || !WORK_PUSH(pending, p->arena, tree->rhs))
+        return false;
+      tree = tree->lhs;
+      continue;
+    }
+    if (!pending.count)
+      return false;
+    tree = WORK_POP(pending);
+  }
 }
 
 static bool has_operand(NodePool *p, Node *tree, Node *operand, NodeKind kind) {
@@ -312,68 +321,103 @@ static Node *apply_local(NodePool *p, NodeMemo *memo, Node *n, unsigned flags) {
 
 static Node *rw_pass(NodePool *p, NodeMemo *memo, Node *n, unsigned flags,
                      bool interned, NodeKind parent) {
-  if (arena_failed(p->arena))
-    return nullptr;
-  unsigned children = formula_arity(n->kind);
-  if (!children)
-    return interned ? n : pool_intern_input(p, n, n);
-  Node *result = (Node *)node_memo_get(memo, (uintptr_t)n);
-  if (result)
-    return result;
-
+  typedef struct {
+    Node *node, *left;
+  } Frame;
+  WORK_STACK(Frame, parents);
   bool weak = flags & RW_SIMPLIFY_WEAK;
-  if (weak && has_boolean_absorber(n, parent, flags & RW_FINITE)) {
-    Node *literal = boolean_absorber(n->kind, n->rhs->kind) ? n->rhs : n->lhs;
-    result = boolean_absorber(n->kind, literal->kind)
-                 ? rw_pass(p, memo, literal, flags, interned, n->kind)
-                 : make_const(p, n->kind == NODE_OR);
-  } else {
-    Node *lhs = rw_pass(p, memo, n->arg, flags, interned, n->kind);
-    if (!lhs)
-      return nullptr;
-    if (weak && (boolean_absorber(n->kind, lhs->kind) ||
-                 (n->kind == NODE_G && (flags & RW_NO_GLOBALLY) &&
-                  n->arg->kind == NODE_G))) {
-      result = lhs;
-    } else {
-      Node shape = *n;
-      shape.arg = lhs;
-      if (children == 2)
-        shape.rhs = rw_pass(p, memo, n->rhs, flags, interned, n->kind);
-      bool unchanged =
-          interned && lhs == n->arg && (children != 2 || shape.rhs == n->rhs);
-      Node *rebuilt = unchanged ? n : pool_intern_input(p, &shape, n);
-      if (rebuilt)
-        result = apply_local(p, memo, rebuilt, flags);
+  Node *result;
+  for (;;) {
+    unsigned children = formula_arity(n->kind);
+    if (!children)
+      result = interned ? n : pool_intern_input(p, n, n);
+    else if (!(result = (Node *)node_memo_get(memo, (uintptr_t)n))) {
+      if (weak &&
+          has_boolean_absorber(p->arena, n, parent, flags & RW_FINITE)) {
+        Node *literal =
+            boolean_absorber(n->kind, n->rhs->kind) ? n->rhs : n->lhs;
+        result =
+            boolean_absorber(n->kind, literal->kind)
+                ? (interned ? literal : pool_intern_input(p, literal, literal))
+                : make_const(p, n->kind == NODE_OR);
+        node_memo_put(p->arena, memo, (uintptr_t)n, (uintptr_t)result);
+      } else {
+        if (arena_failed(p->arena) ||
+            !WORK_PUSH(parents, p->arena, (Frame){n, nullptr}))
+          return nullptr;
+        parent = n->kind;
+        n = n->arg;
+        continue;
+      }
     }
+    while (result && !arena_failed(p->arena)) {
+      if (!parents.count)
+        return result;
+      Frame *f = &WORK_TOP(parents);
+      n = f->node;
+      children = formula_arity(n->kind);
+      if (!f->left && weak &&
+          (boolean_absorber(n->kind, result->kind) ||
+           (n->kind == NODE_G && (flags & RW_NO_GLOBALLY) &&
+            n->arg->kind == NODE_G))) {
+        // The left operand determines this result.
+      } else if (children == 2 && !f->left) {
+        f->left = result;
+        parent = n->kind;
+        n = n->rhs;
+        break;
+      } else {
+        Node shape = *n;
+        shape.arg = f->left ? f->left : result;
+        if (children == 2)
+          shape.rhs = result;
+        bool unchanged = interned && shape.arg == n->arg &&
+                         (children != 2 || shape.rhs == n->rhs);
+        Node *rebuilt = unchanged ? n : pool_intern_input(p, &shape, n);
+        result = rebuilt ? apply_local(p, memo, rebuilt, flags) : nullptr;
+      }
+      --parents.count;
+      node_memo_put(p->arena, memo, (uintptr_t)n, (uintptr_t)result);
+    }
+    if (!result || arena_failed(p->arena))
+      return nullptr;
   }
-  node_memo_put(p->arena, memo, (uintptr_t)n, (uintptr_t)result);
-  return arena_failed(p->arena) ? nullptr : result;
 }
 
 // Preserve the leftmost diagnostic, visiting a shared subformula only once.
 static const char *forbidden_operator(Arena *a, Node *n, unsigned flags,
                                       NodeMemo *seen) {
-  unsigned children = formula_arity(n->kind);
-  if (!children || arena_failed(a) || node_memo_get(seen, (uintptr_t)n))
-    return nullptr;
-  node_memo_put(a, seen, (uintptr_t)n, 1);
-  if (children == 2) {
-    const char *left = forbidden_operator(a, n->lhs, flags, seen);
-    if (left)
-      return left;
+  WORK_STACK(Node *, parents);
+  for (;;) {
+    unsigned children = formula_arity(n->kind);
+    if (children && !node_memo_get(seen, (uintptr_t)n)) {
+      node_memo_put(a, seen, (uintptr_t)n, 1);
+      if (arena_failed(a))
+        return nullptr;
+      if (children == 2) {
+        if (!WORK_PUSH(parents, a, n))
+          return nullptr;
+        n = n->lhs;
+        continue;
+      }
+    } else {
+      if (!parents.count)
+        return nullptr;
+      n = WORK_POP(parents);
+      children = 2;
+    }
+    if (flags & operators[n->kind].flag)
+      return operators[n->kind].name;
+    if (flags & RW_NNF) {
+      if (n->kind == NODE_NOT && n->arg->kind != NODE_AP)
+        return "non-atomic negation";
+      if (n->kind == NODE_IMPL)
+        return "->";
+      if (n->kind == NODE_EQUIV)
+        return "<->";
+    }
+    n = children == 2 ? n->rhs : n->arg;
   }
-  if (flags & operators[n->kind].flag)
-    return operators[n->kind].name;
-  if (flags & RW_NNF) {
-    if (n->kind == NODE_NOT && n->arg->kind != NODE_AP)
-      return "non-atomic negation";
-    if (n->kind == NODE_IMPL)
-      return "->";
-    if (n->kind == NODE_EQUIV)
-      return "<->";
-  }
-  return forbidden_operator(a, children == 2 ? n->rhs : n->arg, flags, seen);
 }
 
 Node *apply_rewrites_checked(Arena *a, Node *root, unsigned flags,
@@ -477,36 +521,42 @@ static void decomp_push(Arena *a, Node ***out, uint32_t *cap, uint32_t *cnt,
 // distribute `G`/`X` over `&&` *only along the spine* — `G(a&&b)`→`Ga,Gb`,
 // `X(a&&b)`→`Xa,Xb` — never descending into F/U/R/W/M (so e.g. `F G(a&&b)` is
 // left intact rather than reshaped to `F(Ga&&Gb)`).
-static void decomp_append(Arena *a, Node *f, Node ***out, uint32_t *cap,
-                          uint32_t *cnt) {
-  if (!f || arena_failed(a))
-    return;
-  if (f->kind == NODE_AND) {
-    decomp_append(a, f->lhs, out, cap, cnt);
-    decomp_append(a, f->rhs, out, cap, cnt);
-    return;
-  }
-  if (f->kind == NODE_G || f->kind == NODE_X || f->kind == NODE_X_STRONG) {
-    Node **sub = nullptr;
-    uint32_t scap = 0, scnt = 0;
-    decomp_append(a, f->arg, &sub, &scap, &scnt);
-    for (uint32_t i = 0; i < scnt; i++) {
-      Node *w = f->kind == NODE_G   ? node_g(a, sub[i])
-                : f->kind == NODE_X ? node_x(a, sub[i])
-                                    : node_x_strong(a, sub[i]);
-      if (!w)
-        return;
-      decomp_push(a, out, cap, cnt, w);
-    }
-    return;
-  }
-  decomp_push(a, out, cap, cnt, f);
-}
-
 uint32_t rewrite_decompose(Arena *a, Node *f, Node ***out) {
+  typedef struct {
+    Node *node;
+    uint32_t first;
+  } Frame;
+  WORK_STACK(Frame, parents);
   Node **arr = nullptr;
   uint32_t cap = 0, cnt = 0;
-  decomp_append(a, f, &arr, &cap, &cnt);
+  while (f && !arena_failed(a)) {
+    if (f->kind == NODE_AND) {
+      if (!WORK_PUSH(parents, a, (Frame){f, 0}))
+        break;
+      f = f->lhs;
+      continue;
+    }
+    if (f->kind == NODE_G || f->kind == NODE_X || f->kind == NODE_X_STRONG) {
+      if (!WORK_PUSH(parents, a, (Frame){f, cnt}))
+        break;
+      f = f->arg;
+      continue;
+    }
+    decomp_push(a, &arr, &cap, &cnt, f);
+    f = nullptr;
+    while (parents.count && !arena_failed(a)) {
+      Frame parent = WORK_POP(parents);
+      NodeKind k = parent.node->kind;
+      if (k == NODE_AND) {
+        f = parent.node->rhs;
+        break;
+      }
+      for (uint32_t i = parent.first; i < cnt && !arena_failed(a); ++i)
+        arr[i] = k == NODE_G   ? node_g(a, arr[i])
+                 : k == NODE_X ? node_x(a, arr[i])
+                               : node_x_strong(a, arr[i]);
+    }
+  }
   if (arena_failed(a)) {
     *out = nullptr;
     return 0;

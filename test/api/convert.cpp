@@ -105,18 +105,12 @@ static void exhausted_value_origins() {
 static void deep_value_origins() {
   std::string source = "INFO { SEMANTICS: Mealy TARGET: Mealy } "
                        "MAIN { OUTPUTS { p; } GUARANTEE { p";
-  // At MAX_DEPTH ordinary conversion still succeeds.
-  for (int i = 0; i < 2000; ++i)
+  for (int i = 0; i < 4096; ++i)
     source += " && true";
-  const auto captured =
-      tlsf::convert_with_value_origins(source + "; } }", "Mealy");
-  CHECK(!captured.ast.value_origins());
-  same_conversion(tlsf::convert(source + "; } }", "Mealy"),
-                  captured.conversion);
-
-  source += " && true; } }";
-  CHECK(!tlsf_convert(source.c_str(), "Mealy"));
-  CHECK(!tlsf_convert_ex(source.c_str(), "Mealy", true));
+  source += "; } }";
+  const auto captured = tlsf::convert_with_value_origins(source, "Mealy");
+  CHECK(captured.ast.value_origins() && captured.ast.value_origins()->complete);
+  same_conversion(tlsf::convert(source, "Mealy"), captured.conversion);
 }
 
 static void incomplete_bus_origins() {
@@ -201,7 +195,37 @@ MAIN {
   CHECK(ap_count == 2);
 }
 
+// Exercise API-only passes and fit the optional source records in their budget.
+static void deep_conversion() {
+  std::string chain = "P";
+  for (int i = 0; i < 4096; ++i)
+    chain += " -> P";
+  const auto captured =
+      tlsf::convert_with_value_origins("INFO { SEMANTICS: Mealy TARGET: Mealy "
+                                       "} MAIN { OUTPUTS { P; } GUARANTEES { " +
+                                           chain + "; } }",
+                                       "Mealy");
+  CHECK(captured.conversion.gr_level == 0);
+  CHECK(captured.ast.value_origins() && captured.ast.value_origins()->complete);
+  const auto *node = tlsf_ast_root(captured.ast.get());
+  TlsfAstVisitor visitor{};
+  visitor.visit_default = [](void *ctx, const TlsfAstNode *) -> void * {
+    ++*static_cast<unsigned *>(ctx);
+    return ctx;
+  };
+  unsigned visits = 0;
+  CHECK(tlsf_ast_accept(node, &visitor, &visits) == &visits && visits == 8193);
+  for (int i = 0; i < 4096; ++i) {
+    CHECK(tlsf_ast_node_kind(node) == TLSF_AST_IMPL);
+    CHECK(
+        !std::strcmp(tlsf_ast_node_ap_name(tlsf_ast_node_child(node, 0)), "p"));
+    node = tlsf_ast_node_child(node, 1);
+  }
+  CHECK(!std::strcmp(tlsf_ast_node_ap_name(node), "p"));
+}
+
 int main() {
+  deep_conversion();
   value_origins();
   exhausted_value_origins();
   deep_value_origins();

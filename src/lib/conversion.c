@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include "ast_walk.h"
 #include "tlsf/convert.h"
 #include "ast_internal.h"
 #include "conversion_internal.h"
@@ -186,33 +187,17 @@ char *conversion_render_ltl(const Node *root, LtlFormat fmt, bool finite,
 }
 
 // Intern every atomic proposition occurring in `n` (no flag change).
-void conversion_intern_aps(ApTable *t, const Node *n) {
-  switch (n->kind) {
-  case NODE_AP:
+static WalkAction intern_atom(const Node *n, void *ctx) {
+  ApTable *t = ctx;
+  if (n->kind == NODE_AP)
     (void)ap_table_intern(t, n->name, 0);
-    return;
-  case NODE_NOT:
-  case NODE_X:
-  case NODE_X_STRONG:
-  case NODE_F:
-  case NODE_G:
-    conversion_intern_aps(t, n->arg);
-    return;
-  case NODE_AND:
-  case NODE_OR:
-  case NODE_IMPL:
-  case NODE_EQUIV:
-  case NODE_U:
-  case NODE_R:
-  case NODE_W:
-  case NODE_M:
-    conversion_intern_aps(t, n->lhs);
-    conversion_intern_aps(t, n->rhs);
-    return;
-  default:
-    return; // true / false
-  }
+  return arena_failed(t->arena) ? WALK_STOP : WALK_CHILDREN;
 }
+
+void conversion_intern_aps(ApTable *t, const Node *n) {
+  ast_preorder(t->arena, n, intern_atom, t);
+}
+
 void conversion_seed_signals(ApTable *aps, const TlsfSpec *spec) {
   // Seed the AP table with scalar signals so input/output flags are known.
   // (Buses are exploded into scalar elements during expand().)

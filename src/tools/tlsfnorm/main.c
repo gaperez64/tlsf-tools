@@ -317,9 +317,10 @@ int main(int argc, char *argv[]) {
 
   if (tracefp && tracefp != stderr)
     fclose(tracefp);
-  if (output_file)
-    fclose(out);
+  bool printed = !arena_failed(spec->arena) && !ferror(out);
+  if ((output_file ? fclose(out) : fflush(out)) != 0)
+    printed = false;
   arena_free(sa);
   spec_free(spec);
-  return 0;
+  return printed ? 0 : 1;
 }

@@ -1,3 +1,4 @@
+#include "work_stack.h"
 #include "node_pool.h"
 #include "arena_budget.h"
 
@@ -196,65 +197,69 @@ typedef struct {
 } ConstantEntry;
 
 // Keep recent answers on the stack when looking through shared operands.
-static NodeKind constant_value(ConstantEntry cache[64], const Node *n,
-                               bool finite) {
-  if (!formula_arity(n->kind))
-    return literal(n);
-  size_t slot = ((uintptr_t)n / _Alignof(Node)) % 64;
-  if (cache[slot].node == n)
-    return cache[slot].value;
-  NodeKind value = NODE_AP;
-  if (formula_arity(n->kind) == 1) {
-    value = constant_value(cache, n->arg, finite);
-    if (n->kind == NODE_NOT && value != NODE_AP)
-      value = value == NODE_TRUE ? NODE_FALSE : NODE_TRUE;
-    if (finite && ((n->kind == NODE_X && value == NODE_FALSE) ||
-                   (n->kind == NODE_X_STRONG && value == NODE_TRUE)))
-      value = NODE_AP;
-  } else {
-    NodeKind r = constant_value(cache, n->rhs, finite);
-    switch (n->kind) {
-    case NODE_U:
-    case NODE_R:
-      value = r;
-      break;
-    case NODE_W:
-    case NODE_OR:
-    case NODE_IMPL:
-    case NODE_M:
-    case NODE_AND: {
-      bool disj =
-          n->kind == NODE_OR || n->kind == NODE_W || n->kind == NODE_IMPL;
-      NodeKind absorber = disj ? NODE_TRUE : NODE_FALSE;
-      if (r == absorber) {
-        value = r;
-        break;
+static NodeKind constant_value(Arena *arena, ConstantEntry cache[64],
+                               const Node *n, bool finite) {
+  typedef struct {
+    const Node *node;
+    NodeKind right;
+    bool have_right;
+  } Frame;
+  WORK_STACK(Frame, parents);
+  NodeKind value;
+  for (;;) {
+    unsigned arity = formula_arity(n->kind);
+    size_t slot = ((uintptr_t)n / _Alignof(Node)) % 64;
+    if (!arity)
+      value = literal(n);
+    else if (cache[slot].node == n)
+      value = cache[slot].value;
+    else {
+      if (!WORK_PUSH(parents, arena, (Frame){.node = n}))
+        return NODE_AP;
+      n = arity == 2 ? n->rhs : n->arg;
+      continue;
+    }
+    while (parents.count) {
+      Frame *f = &WORK_TOP(parents);
+      n = f->node;
+      if (formula_arity(n->kind) == 1) {
+        if (n->kind == NODE_NOT && value != NODE_AP)
+          value = value == NODE_TRUE ? NODE_FALSE : NODE_TRUE;
+        if (finite && ((n->kind == NODE_X && value == NODE_FALSE) ||
+                       (n->kind == NODE_X_STRONG && value == NODE_TRUE)))
+          value = NODE_AP;
+      } else if (n->kind != NODE_U && n->kind != NODE_R) {
+        bool disj =
+            n->kind == NODE_OR || n->kind == NODE_W || n->kind == NODE_IMPL;
+        NodeKind absorber = disj ? NODE_TRUE : NODE_FALSE;
+        if (!f->have_right) {
+          if (n->kind == NODE_EQUIV ? value != NODE_AP : value != absorber) {
+            f->right = value;
+            f->have_right = true;
+            n = n->lhs;
+            break;
+          }
+        } else if (n->kind == NODE_EQUIV) {
+          if (value != NODE_AP)
+            value = value == f->right ? NODE_TRUE : NODE_FALSE;
+        } else {
+          if (n->kind == NODE_IMPL && value != NODE_AP)
+            value = value == NODE_TRUE ? NODE_FALSE : NODE_TRUE;
+          if (value != absorber && value != f->right)
+            value = NODE_AP;
+        }
       }
-      NodeKind l = constant_value(cache, n->lhs, finite);
-      if (n->kind == NODE_IMPL && l != NODE_AP)
-        l = l == NODE_TRUE ? NODE_FALSE : NODE_TRUE;
-      if (l == absorber || (l == r))
-        value = l;
-      break;
+      slot = ((uintptr_t)n / _Alignof(Node)) % 64;
+      cache[slot] = (ConstantEntry){n, value};
+      --parents.count;
     }
-    case NODE_EQUIV: {
-      if (r != NODE_AP) {
-        NodeKind l = constant_value(cache, n->lhs, finite);
-        if (l != NODE_AP)
-          value = l == r ? NODE_TRUE : NODE_FALSE;
-      }
-      break;
-    }
-    default:
-      break;
-    }
+    if (!parents.count)
+      return value;
   }
-  cache[slot].node = n;
-  cache[slot].value = value;
-  return value;
 }
 
-bool has_boolean_absorber(const Node *n, NodeKind parent, bool finite) {
+bool has_boolean_absorber(Arena *arena, const Node *n, NodeKind parent,
+                          bool finite) {
   // A nonabsorbing conjunction has no false conjunct anywhere on its spine.
   // The same holds for true disjuncts, under either NNF polarity.
   if (n->kind == parent || (n->kind != NODE_AND && n->kind != NODE_OR))
@@ -265,8 +270,10 @@ bool has_boolean_absorber(const Node *n, NodeKind parent, bool finite) {
   if (!formula_arity(n->rhs->kind) && !formula_arity(n->lhs->kind))
     return false;
   ConstantEntry cache[64] = {0};
-  return boolean_absorber(n->kind, constant_value(cache, n->rhs, finite)) ||
-         boolean_absorber(n->kind, constant_value(cache, n->lhs, finite));
+  return boolean_absorber(n->kind,
+                          constant_value(arena, cache, n->rhs, finite)) ||
+         boolean_absorber(n->kind,
+                          constant_value(arena, cache, n->lhs, finite));
 }
 
 void pool_free_tables(NodePool *p) {

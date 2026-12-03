@@ -1327,7 +1327,7 @@ static TlsfObfuscateStatus obfuscate(Job *job, const char *source, size_t size,
   if (!out)
     return fail(result, TLSF_OBFUSCATE_NO_MEMORY, "out of memory");
   print_tlsf(out, w, /*include_global=*/true);
-  if (fclose(out) != 0 || !text) {
+  if (fclose(out) != 0 || !text || arena_failed(w->arena)) {
     free(text);
     return fail(result, TLSF_OBFUSCATE_NO_MEMORY, "out of memory");
   }

@@ -1,4 +1,5 @@
 #include "gr.h"
+#include "ast_walk.h"
 
 // ===========================================================================
 // Generalized Reactivity GR(k) recognition.
@@ -23,104 +24,84 @@
 // Structural equality, propositional / transition tests
 // ---------------------------------------------------------------------------
 
-static bool node_eq(const Node *a, const Node *b) {
-  if (a == b)
-    return true;
-  if (a->kind != b->kind)
-    return false;
-  switch (a->kind) {
-  case NODE_TRUE:
-  case NODE_FALSE:
-    return true;
-  case NODE_AP:
-    return a->name == b->name;
-  case NODE_INT:
-    return a->ival == b->ival;
-  case NODE_NOT:
-  case NODE_X:
-  case NODE_X_STRONG:
-  case NODE_F:
-  case NODE_G:
-    return node_eq(a->arg, b->arg);
-  case NODE_AND:
-  case NODE_OR:
-  case NODE_IMPL:
-  case NODE_EQUIV:
-  case NODE_U:
-  case NODE_R:
-  case NODE_W:
-  case NODE_M:
-    return node_eq(a->lhs, b->lhs) && node_eq(a->rhs, b->rhs);
-  default:
-    return false;
+static bool node_eq(Arena *arena, const Node *a, const Node *b) {
+  typedef struct {
+    const Node *a, *b;
+  } Pair;
+  WORK_STACK(Pair, pending);
+  for (;;) {
+    if (a != b) {
+      if (a->kind != b->kind || (a->kind == NODE_AP && a->name != b->name) ||
+          (a->kind == NODE_INT && a->ival != b->ival))
+        return false;
+      unsigned arity = ast_arity(a);
+      if (arity) {
+        if (arity == 2 && !WORK_PUSH(pending, arena, (Pair){a->rhs, b->rhs}))
+          return false;
+        a = a->arg;
+        b = b->arg;
+        continue;
+      }
+    }
+    if (!pending.count)
+      return true;
+    Pair f = WORK_POP(pending);
+    a = f.a;
+    b = f.b;
   }
 }
 
-static bool is_prop(const Node *n) {
-  switch (n->kind) {
-  case NODE_TRUE:
-  case NODE_FALSE:
-  case NODE_AP:
-    return true;
-  case NODE_NOT:
-    return is_prop(n->arg);
-  case NODE_AND:
-  case NODE_OR:
-  case NODE_IMPL:
-  case NODE_EQUIV:
-    return is_prop(n->lhs) && is_prop(n->rhs);
-  default:
-    return false;
-  }
-}
+typedef enum { PROPOSITIONAL, TRANSITION, LIVENESS } Fragment;
 
-static bool is_trans(const Node *n) {
-  switch (n->kind) {
-  case NODE_TRUE:
-  case NODE_FALSE:
-  case NODE_AP:
-    return true;
-  case NODE_NOT:
-    return is_trans(n->arg);
-  case NODE_AND:
-  case NODE_OR:
-  case NODE_IMPL:
-  case NODE_EQUIV:
-    return is_trans(n->lhs) && is_trans(n->rhs);
-  case NODE_X:
-  case NODE_X_STRONG:
-    return is_prop(n->arg);
-  default:
-    return false;
-  }
-}
-
-// G F m or F G m (with m a transition predicate)?
-static bool is_livelit_shape(const Node *n) {
-  if (n->kind == NODE_G && n->arg->kind == NODE_F)
-    return is_trans(n->arg->arg);
-  if (n->kind == NODE_F && n->arg->kind == NODE_G)
-    return is_trans(n->arg->arg);
-  return false;
-}
-
-// A Boolean combination whose leaves are all GF/FG literals (or true/false).
-static bool is_live_combo(const Node *n) {
-  if (is_livelit_shape(n))
-    return true;
-  switch (n->kind) {
-  case NODE_TRUE:
-  case NODE_FALSE:
-    return true;
-  case NODE_NOT:
-    return is_live_combo(n->arg);
-  case NODE_AND:
-  case NODE_OR:
-  case NODE_IMPL:
-  case NODE_EQUIV:
-    return is_live_combo(n->lhs) && is_live_combo(n->rhs);
-  default:
-    return false;
+// Boolean combinations of the leaves admitted by each GR fragment.
+static bool in_fragment(Arena *arena, const Node *n, Fragment fragment) {
+  typedef struct {
+    const Node *node;
+    Fragment fragment;
+  } Frame;
+  WORK_STACK(Frame, pending);
+  for (;;) {
+    switch (n->kind) {
+    case NODE_TRUE:
+    case NODE_FALSE:
+      break;
+    case NODE_AP:
+      if (fragment == LIVENESS)
+        return false;
+      break;
+    case NODE_AND:
+    case NODE_OR:
+    case NODE_IMPL:
+    case NODE_EQUIV:
+      if (!WORK_PUSH(pending, arena, (Frame){n->rhs, fragment}))
+        return false;
+      [[fallthrough]];
+    case NODE_NOT:
+      n = n->arg;
+      continue;
+    case NODE_X:
+    case NODE_X_STRONG:
+      if (fragment != TRANSITION)
+        return false;
+      fragment = PROPOSITIONAL;
+      n = n->arg;
+      continue;
+    case NODE_G:
+    case NODE_F:
+      if (fragment != LIVENESS ||
+          n->arg->kind != (n->kind == NODE_G ? NODE_F : NODE_G))
+        return false;
+      fragment = TRANSITION;
+      n = n->arg->arg;
+      continue;
+    default:
+      return false;
+    }
+    if (!pending.count)
+      return true;
+    Frame f = WORK_POP(pending);
+    fragment = f.fragment;
+    n = f.node;
   }
 }
 
@@ -134,6 +115,7 @@ typedef struct {
 } Atom;
 
 typedef struct {
+  Arena *arena;
   Atom atoms[GR_ATOMS];
   int n;
   bool overflow;
@@ -141,7 +123,7 @@ typedef struct {
 
 static int atom_index(AtomTab *t, const Node *base, bool ineg) {
   for (int i = 0; i < t->n; i++)
-    if (t->atoms[i].ineg == ineg && node_eq(t->atoms[i].base, base))
+    if (t->atoms[i].ineg == ineg && node_eq(t->arena, t->atoms[i].base, base))
       return i;
   if (t->n >= GR_ATOMS) {
     t->overflow = true;
@@ -156,7 +138,7 @@ static int atom_index(AtomTab *t, const Node *base, bool ineg) {
 static bool literal(const Node *n, AtomTab *t, int *idx, bool *lneg) {
   if (n->kind == NODE_G && n->arg->kind == NODE_F) {
     const Node *m = n->arg->arg; // GF m
-    if (!is_trans(m))
+    if (!in_fragment(t->arena, m, TRANSITION))
       return false;
     if (m->kind == NODE_NOT)
       *idx = atom_index(t, m->arg, true);
@@ -167,7 +149,7 @@ static bool literal(const Node *n, AtomTab *t, int *idx, bool *lneg) {
   }
   if (n->kind == NODE_F && n->arg->kind == NODE_G) {
     const Node *m = n->arg->arg; // FG m = ¬GF¬m
-    if (!is_trans(m))
+    if (!in_fragment(t->arena, m, TRANSITION))
       return false;
     if (m->kind == NODE_NOT)
       *idx = atom_index(t, m->arg, false); // GF(¬¬x)=GF x
@@ -240,77 +222,79 @@ static void cnf_or(Cnf *dst, const Cnf *a, const Cnf *b) {
 
 // CNF of `n` under polarity `pos` (n is a Boolean combination of GF/FG).
 static void cnf_of(const Node *n, bool pos, AtomTab *t, Cnf *out) {
-  int idx;
-  bool lneg;
-  if (literal(n, t, &idx, &lneg)) {
-    cnf_true(out);
-    if (idx < 0) {
-      out->overflow = true;
-      return;
-    }
-    bool neg = lneg ^ !pos;
-    cnf_add(out, neg ? (Clause){0, 1ull << idx} : (Clause){1ull << idx, 0});
-    return;
-  }
-
-  switch (n->kind) {
-  case NODE_TRUE:
-    pos ? cnf_true(out) : cnf_false(out);
-    return;
-  case NODE_FALSE:
-    pos ? cnf_false(out) : cnf_true(out);
-    return;
-  case NODE_NOT:
-    cnf_of(n->arg, !pos, t, out);
-    return;
-  case NODE_AND: {
-    Cnf l, r;
-    cnf_of(n->lhs, pos, t, &l);
-    cnf_of(n->rhs, pos, t, &r);
-    pos ? cnf_and(out, &l, &r) : cnf_or(out, &l, &r);
-    return;
-  }
-  case NODE_OR: {
-    Cnf l, r;
-    cnf_of(n->lhs, pos, t, &l);
-    cnf_of(n->rhs, pos, t, &r);
-    pos ? cnf_or(out, &l, &r) : cnf_and(out, &l, &r);
-    return;
-  }
-  case NODE_IMPL: { // a -> b  ==  ¬a ∨ b
-    Cnf l, r;
-    cnf_of(n->lhs, !pos, t, &l);
-    cnf_of(n->rhs, pos, t, &r);
-    pos ? cnf_or(out, &l, &r) : cnf_and(out, &l, &r);
-    return;
-  }
-  case NODE_EQUIV: {
-    // pos: (¬a∨b) ∧ (¬b∨a);  neg: (a∧¬b) ∨ (¬a∧b)
-    Cnf a0, a1, b0, b1, c1, c2;
-    if (pos) {
-      cnf_of(n->lhs, false, t, &a0);
-      cnf_of(n->rhs, true, t, &b1);
-      cnf_or(&c1, &a0, &b1);
-      cnf_of(n->rhs, false, t, &b0);
-      cnf_of(n->lhs, true, t, &a1);
-      cnf_or(&c2, &b0, &a1);
-      cnf_and(out, &c1, &c2);
+  enum Combine { EVAL, CONJUNCTION, DISJUNCTION };
+  typedef struct {
+    const Node *node;
+    bool pos;
+    enum Combine combine;
+  } Task;
+  WORK_STACK(Task, pending);
+  WORK_STACK_N(Cnf, values, 1);
+  Task task = {n, pos, EVAL};
+  for (;;) {
+    if (task.combine != EVAL) {
+      Cnf right = *out;
+      const Cnf *left = &WORK_POP(values);
+      if (task.combine == CONJUNCTION)
+        cnf_and(out, left, &right);
+      else
+        cnf_or(out, left, &right);
     } else {
-      cnf_of(n->lhs, true, t, &a1);
-      cnf_of(n->rhs, false, t, &b0);
-      cnf_and(&c1, &a1, &b0);
-      cnf_of(n->lhs, false, t, &a0);
-      cnf_of(n->rhs, true, t, &b1);
-      cnf_and(&c2, &a0, &b1);
-      cnf_or(out, &c1, &c2);
+      n = task.node;
+      pos = task.pos;
+      int idx;
+      bool lneg;
+      if (literal(n, t, &idx, &lneg)) {
+        cnf_true(out);
+        if (idx < 0)
+          out->overflow = true;
+        else
+          cnf_add(out, (lneg ^ !pos) ? (Clause){0, 1ull << idx}
+                                     : (Clause){1ull << idx, 0});
+      } else if (n->kind == NODE_TRUE || n->kind == NODE_FALSE) {
+        if ((n->kind == NODE_TRUE) == pos)
+          cnf_true(out);
+        else
+          cnf_false(out);
+      } else if (n->kind == NODE_NOT) {
+        task = (Task){n->arg, !pos, EVAL};
+        continue;
+      } else {
+        if (n->kind != NODE_AND && n->kind != NODE_OR && n->kind != NODE_IMPL &&
+            n->kind != NODE_EQUIV)
+          goto fail;
+        bool conj = n->kind == NODE_AND || n->kind == NODE_EQUIV;
+        enum Combine op = conj == pos ? CONJUNCTION : DISJUNCTION;
+        if (!WORK_PUSH(pending, t->arena, (Task){.combine = op}))
+          goto fail;
+        if (n->kind == NODE_EQUIV) {
+          enum Combine inner = pos ? DISJUNCTION : CONJUNCTION;
+          // (¬a∨b)∧(¬b∨a), or (a∧¬b)∨(¬a∧b).
+          if (!WORK_PUSH(pending, t->arena, (Task){.combine = inner}) ||
+              !WORK_PUSH(pending, t->arena,
+                         (Task){pos ? n->lhs : n->rhs, true, EVAL}) ||
+              !WORK_PUSH(pending, t->arena,
+                         (Task){pos ? n->rhs : n->lhs, false, EVAL}) ||
+              !WORK_PUSH(pending, t->arena, (Task){.combine = inner}))
+            goto fail;
+        }
+        if (!WORK_PUSH(pending, t->arena, (Task){n->rhs, pos, EVAL}))
+          goto fail;
+        task = (Task){
+            n->lhs,
+            (n->kind == NODE_IMPL || n->kind == NODE_EQUIV) ? !pos : pos, EVAL};
+        continue;
+      }
     }
-    return;
+    if (!pending.count)
+      return;
+    task = WORK_POP(pending);
+    if (task.combine == EVAL && !WORK_PUSH(values, t->arena, *out))
+      goto fail;
   }
-  default:
-    cnf_true(out);
-    out->overflow = true;
-    return;
-  }
+fail:
+  cnf_true(out);
+  out->overflow = true;
 }
 
 // ===========================================================================
@@ -319,33 +303,35 @@ static void cnf_of(const Node *n, bool pos, AtomTab *t, Cnf *out) {
 
 // 0 = no liveness (init/safety), 1 = liveness (set *live), -1 = not in
 // fragment.
-static int classify_general(const Node *n, const Node **live) {
-  if (is_prop(n))
+static int classify_general(Arena *arena, const Node *n, const Node **live) {
+  if (in_fragment(arena, n, PROPOSITIONAL))
     return 0;
-  if (is_live_combo(n)) {
+  if (in_fragment(arena, n, LIVENESS)) {
     *live = n;
     return 1;
   }
-  if (n->kind == NODE_G && is_trans(n->arg))
+  if (n->kind == NODE_G && in_fragment(arena, n->arg, TRANSITION))
     return 0; // safety
   return -1;
 }
 
 // Invariant section conjunct: the formula f stands for G f.
 static int classify_invariant(TlsfSpec *sp, const Node *f, const Node **live) {
-  if (is_trans(f))
-    return 0; // G(transition) safety
-  if (is_live_combo(f)) {
-    *live = f; // G of a stable liveness combination is the combination
-    return 1;
+  for (;;) {
+    if (in_fragment(sp->arena, f, TRANSITION))
+      return 0; // G(transition) safety
+    if (in_fragment(sp->arena, f, LIVENESS)) {
+      *live = f; // G of a stable liveness combination is the combination
+      return 1;
+    }
+    if (f->kind == NODE_F && in_fragment(sp->arena, f->arg, TRANSITION)) {
+      *live = node_g(sp->arena, (Node *)f); // G F b
+      return 1;
+    }
+    if (f->kind != NODE_G)
+      return -1;
+    f = f->arg;
   }
-  if (f->kind == NODE_F && is_trans(f->arg)) {
-    *live = node_g(sp->arena, (Node *)f); // G F b
-    return 1;
-  }
-  if (f->kind == NODE_G)
-    return classify_invariant(sp, f->arg, live); // G(G m) = G m
-  return -1;
 }
 
 // Push G through conjunction (G(x ∧ y) = G x ∧ G y) and collapse G(G x)=G x,
@@ -353,72 +339,56 @@ static int classify_invariant(TlsfSpec *sp, const Node *f, const Node **live) {
 static Node *gnorm(Arena *a, const Node *n) {
   if (!n || arena_failed(a))
     return nullptr;
-  // Sequence sibling allocations in GCC's historical right-first order.
-  switch (n->kind) {
-  case NODE_G: {
-    Node *m = gnorm(a, n->arg);
-    if (!m)
-      return nullptr;
-    if (m->kind == NODE_AND) {
-      // Preserve GCC's right-first allocation order.
-      Node *r = gnorm(a, node_g(a, m->rhs));
-      Node *l = gnorm(a, node_g(a, m->lhs));
-      return node_and(a, l, r);
+  typedef struct {
+    const Node *node;
+    Node *right;
+    bool globally;
+  } Frame;
+  WORK_STACK(Frame, parents);
+  bool globally = false;
+  Node *result;
+  for (;;) {
+    // Carry G down a conjunction, coalescing any nested G on the way.
+    while (n->kind == NODE_G) {
+      globally = true;
+      n = n->arg;
     }
-    if (m->kind == NODE_G)
-      return m;
-    return node_g(a, m);
-  }
-  case NODE_NOT:
-    return node_not(a, gnorm(a, n->arg));
-  case NODE_X:
-    return node_x(a, gnorm(a, n->arg));
-  case NODE_X_STRONG:
-    return node_x_strong(a, gnorm(a, n->arg));
-  case NODE_F:
-    return node_f(a, gnorm(a, n->arg));
-  case NODE_AND: {
-    Node *r = gnorm(a, n->rhs);
-    Node *l = gnorm(a, n->lhs);
-    return node_and(a, l, r);
-  }
-  case NODE_OR: {
-    Node *r = gnorm(a, n->rhs);
-    Node *l = gnorm(a, n->lhs);
-    return node_or(a, l, r);
-  }
-  case NODE_IMPL: {
-    Node *r = gnorm(a, n->rhs);
-    Node *l = gnorm(a, n->lhs);
-    return node_impl(a, l, r);
-  }
-  case NODE_EQUIV: {
-    Node *r = gnorm(a, n->rhs);
-    Node *l = gnorm(a, n->lhs);
-    return node_equiv(a, l, r);
-  }
-  case NODE_U: {
-    Node *r = gnorm(a, n->rhs);
-    Node *l = gnorm(a, n->lhs);
-    return node_u(a, l, r);
-  }
-  case NODE_R: {
-    Node *r = gnorm(a, n->rhs);
-    Node *l = gnorm(a, n->lhs);
-    return node_r(a, l, r);
-  }
-  case NODE_W: {
-    Node *r = gnorm(a, n->rhs);
-    Node *l = gnorm(a, n->lhs);
-    return node_w(a, l, r);
-  }
-  case NODE_M: {
-    Node *r = gnorm(a, n->rhs);
-    Node *l = gnorm(a, n->lhs);
-    return node_m(a, l, r);
-  }
-  default:
-    return (Node *)n;
+    unsigned arity = ast_arity(n);
+    if (arity) {
+      if (!WORK_PUSH(parents, a, (Frame){n, nullptr, globally}))
+        return nullptr;
+      globally &= n->kind == NODE_AND;
+      n = arity == 2 ? n->rhs : n->arg;
+      continue;
+    }
+    result = globally ? node_g(a, (Node *)n) : (Node *)n;
+    while (result && parents.count) {
+      Frame *f = &WORK_TOP(parents);
+      n = f->node;
+      if (ast_arity(n) == 2 && !f->right) {
+        f->right = result;
+        globally = f->globally && n->kind == NODE_AND;
+        n = n->lhs;
+        break;
+      }
+      if (n->arg == result && (!f->right || f->right == n->rhs))
+        result = (Node *)n;
+      else {
+        Node *op = ARENA_ALLOC(a, Node);
+        if (!op)
+          return nullptr;
+        op->kind = n->kind;
+        op->arg = result;
+        if (f->right)
+          op->rhs = f->right;
+        result = op;
+      }
+      if (f->globally && n->kind != NODE_AND)
+        result = node_g(a, result);
+      --parents.count;
+    }
+    if (!parents.count || !result)
+      return result;
   }
 }
 
@@ -448,24 +418,25 @@ int gr_level(TlsfSpec *spec) {
   // Flatten each section's formulas into conjuncts and classify them.
 #define WALK(list, is_sys, SECKIND)                                            \
   for (uint32_t _i = 0; _i < (list).count; _i++) {                             \
-    const Node *_stack[64];                                                    \
-    int _sp = 0;                                                               \
-    _stack[_sp++] = gnorm(spec->arena, (list).formulas[_i]);                   \
-    while (_sp > 0) {                                                          \
-      const Node *_n = _stack[--_sp];                                          \
+    WORK_STACK(const Node *, pending);                                         \
+    const Node *normalized = gnorm(spec->arena, (list).formulas[_i]);          \
+    if (!WORK_PUSH(pending, spec->arena, normalized))                          \
+      return -1;                                                               \
+    while (pending.count) {                                                    \
+      const Node *_n = WORK_POP(pending);                                      \
       if (!_n)                                                                 \
         return -1;                                                             \
       if (_n->kind == NODE_AND) {                                              \
-        if (_sp + 2 > 64)                                                      \
+        if (!WORK_PUSH(pending, spec->arena, _n->lhs) ||                       \
+            !WORK_PUSH(pending, spec->arena, _n->rhs))                         \
           return -1;                                                           \
-        _stack[_sp++] = _n->lhs;                                               \
-        _stack[_sp++] = _n->rhs;                                               \
         continue;                                                              \
       }                                                                        \
       if ((SECKIND) == 0)                                                      \
-        COLLECT(_n, is_sys, is_prop(_n) ? 0 : -1);                             \
+        COLLECT(_n, is_sys,                                                    \
+                in_fragment(spec->arena, _n, PROPOSITIONAL) ? 0 : -1);         \
       else if ((SECKIND) == 1)                                                 \
-        COLLECT(_n, is_sys, classify_general(_n, &_l));                        \
+        COLLECT(_n, is_sys, classify_general(spec->arena, _n, &_l));           \
       else                                                                     \
         COLLECT(_n, is_sys, classify_invariant(spec, _n, &_l));                \
     }                                                                          \
@@ -481,7 +452,7 @@ int gr_level(TlsfSpec *spec) {
 #undef COLLECT
 
   // Build CNF of  (⋀ env_live) -> (⋀ sys_live).
-  AtomTab t = {0};
+  AtomTab t = {.arena = spec->arena};
   Cnf cnf_b;
   cnf_true(&cnf_b);
   for (int i = 0; i < n_sys; i++) {

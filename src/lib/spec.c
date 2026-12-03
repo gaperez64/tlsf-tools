@@ -1,3 +1,4 @@
+#include "ast_walk.h"
 #include "tlsf/spec.h"
 
 #include "spec_internal.h"
@@ -60,46 +61,30 @@ typedef struct SignalWrap {
 static bool wrap_signal_aps(Arena *arena, Node **slot,
                             const SignalDecl *outputs, uint32_t count,
                             bool shift_outputs, SignalWrap **wraps) {
-  Node *node = *slot;
-  if (!node || arena_failed(arena))
-    return false;
-  switch (node->kind) {
-  case NODE_AP: {
-    // Every atom outside OUTPUTS is an environment input, including implicit
-    // (undeclared) atoms, just as in residual_signal_matches().
-    if (signal_name_in(node->name, outputs, count) != shift_outputs)
+  WORK_STACK(Node **, pending);
+  for (;;) {
+    Node *node = *slot;
+    if (!node || arena_failed(arena))
+      return false;
+    if (node->kind == NODE_AP &&
+        signal_name_in(node->name, outputs, count) == shift_outputs) {
+      Node *wrapped = node_x(arena, node);
+      if (!wrapped)
+        return false;
+      SignalWrap *wrap = ARENA_ALLOC(arena, SignalWrap);
+      if (!wrap)
+        return false;
+      *wrap = (SignalWrap){.slot = slot, .wrapped = wrapped, .next = *wraps};
+      *wraps = wrap;
+    } else if (node->kind >= NODE_NOT && node->kind <= NODE_X_STRONG) {
+      if (ast_arity(node) == 2 && !WORK_PUSH(pending, arena, &node->rhs))
+        return false;
+      slot = &node->arg;
+      continue;
+    }
+    if (!pending.count)
       return true;
-    Node *wrapped = node_x(arena, node);
-    if (!wrapped)
-      return false;
-    SignalWrap *wrap = ARENA_ALLOC(arena, SignalWrap);
-    if (!wrap)
-      return false;
-    *wrap = (SignalWrap){.slot = slot, .wrapped = wrapped, .next = *wraps};
-    *wraps = wrap;
-    return true;
-  }
-  case NODE_NOT:
-  case NODE_X:
-  case NODE_X_STRONG:
-  case NODE_F:
-  case NODE_G:
-    return wrap_signal_aps(arena, &node->arg, outputs, count, shift_outputs,
-                           wraps);
-  case NODE_AND:
-  case NODE_OR:
-  case NODE_IMPL:
-  case NODE_EQUIV:
-  case NODE_U:
-  case NODE_R:
-  case NODE_W:
-  case NODE_M:
-    return wrap_signal_aps(arena, &node->lhs, outputs, count, shift_outputs,
-                           wraps) &&
-           wrap_signal_aps(arena, &node->rhs, outputs, count, shift_outputs,
-                           wraps);
-  default:
-    return true;
+    slot = WORK_POP(pending);
   }
 }
 
@@ -459,109 +444,31 @@ const char *spec_target_name(Target t) {
   return t == TARGET_MOORE ? "Moore" : "Mealy";
 }
 
-static bool node_has_strong_next(const Node *n) {
-  if (!n)
-    return false;
-  switch (n->kind) {
-  case NODE_X_STRONG:
-    return true;
-  case NODE_NOT:
-  case NODE_X:
-  case NODE_F:
-  case NODE_G:
-  case NODE_INT_NEG:
-  case NODE_SET_SIZE:
-  case NODE_SET_MIN:
-  case NODE_SET_MAX:
-    return node_has_strong_next(n->arg);
-  case NODE_AND:
-  case NODE_OR:
-  case NODE_IMPL:
-  case NODE_EQUIV:
-  case NODE_U:
-  case NODE_R:
-  case NODE_W:
-  case NODE_M:
-  case NODE_INT_ADD:
-  case NODE_INT_SUB:
-  case NODE_INT_MUL:
-  case NODE_INT_DIV:
-  case NODE_INT_MOD:
-  case NODE_CMP_EQ:
-  case NODE_CMP_NE:
-  case NODE_CMP_LT:
-  case NODE_CMP_LE:
-  case NODE_CMP_GT:
-  case NODE_CMP_GE:
-  case NODE_NEXT_N:
-  case NODE_SET_UNION:
-  case NODE_SET_INTER:
-  case NODE_SET_DIFF:
-  case NODE_IN:
-  case NODE_MATCH:
-    return node_has_strong_next(n->lhs) || node_has_strong_next(n->rhs);
-  case NODE_DEF_CALL:
-  case NODE_PATTERN:
-    for (uint16_t i = 0; i < n->call_argc; i++)
-      if (node_has_strong_next(n->call_args[i]))
-        return true;
-    return false;
-  case NODE_BUS_INDEX:
-    return node_has_strong_next(n->bus_index);
-  case NODE_ITE:
-    return node_has_strong_next(n->if_cond) ||
-           node_has_strong_next(n->if_then) || node_has_strong_next(n->if_else);
-  case NODE_FORALL:
-  case NODE_EXISTS:
-  case NODE_SUM:
-  case NODE_PRODUCT:
-  case NODE_SET_BIG_UNION:
-  case NODE_SET_BIG_INTER:
-  case NODE_G_RANGE:
-  case NODE_F_RANGE:
-    return n->bounded.strong || node_has_strong_next(n->qlo) ||
-           node_has_strong_next(n->qhi) || node_has_strong_next(n->qset) ||
-           node_has_strong_next(n->qbody);
-  case NODE_SET:
-  case NODE_SET_ENUM:
-    for (uint16_t i = 0; i < n->set_size; i++)
-      if (node_has_strong_next(n->set_elems[i]))
-        return true;
-    return false;
-  default:
-    return false;
+static WalkAction check_next(const Node *n, void *ctx) {
+  if (n->kind == NODE_X_STRONG ||
+      ((n->kind == NODE_F_RANGE || n->kind == NODE_G_RANGE) &&
+       n->bounded.strong)) {
+    fprintf(tlsf_diagnostic_stream(),
+            "%s: X[!] is only valid under finite semantics\n",
+            (const char *)ctx);
+    return WALK_STOP;
   }
-}
-
-static bool formula_list_has_strong_next(const FormulaList *list) {
-  for (uint32_t i = 0; i < list->count; i++)
-    if (node_has_strong_next(list->formulas[i]))
-      return true;
-  return false;
+  return WALK_CHILDREN;
 }
 
 bool spec_validate_semantics(const TlsfSpec *s, const char *prog) {
   if (semantics_is_finite(s->info.semantics))
     return true;
-
   for (uint16_t i = 0; i < s->def_count; i++)
-    if (node_has_strong_next(s->defs[i].body)) {
-      fprintf(tlsf_diagnostic_stream(),
-              "%s: X[!] is only valid under finite semantics\n", prog);
+    if (!ast_preorder(s->arena, s->defs[i].body, check_next, (void *)prog))
       return false;
-    }
-
-  if (formula_list_has_strong_next(&s->initially) ||
-      formula_list_has_strong_next(&s->require) ||
-      formula_list_has_strong_next(&s->assume) ||
-      formula_list_has_strong_next(&s->preset) ||
-      formula_list_has_strong_next(&s->assert_) ||
-      formula_list_has_strong_next(&s->guarantee)) {
-    fprintf(tlsf_diagnostic_stream(),
-            "%s: X[!] is only valid under finite semantics\n", prog);
-    return false;
-  }
-
+  const FormulaList *lists[] = {&s->initially, &s->require, &s->assume,
+                                &s->preset,    &s->assert_, &s->guarantee};
+  for (unsigned l = 0; l < sizeof lists / sizeof *lists; ++l)
+    for (uint32_t i = 0; i < lists[l]->count; ++i)
+      if (!ast_preorder(s->arena, lists[l]->formulas[i], check_next,
+                        (void *)prog))
+        return false;
   return true;
 }
 
@@ -628,28 +535,9 @@ static bool ltlxba_atom_ok(const char *name, const char *prog) {
   return false;
 }
 
-static bool ltlxba_formula_ok(const Node *n, const char *prog) {
-  switch (n->kind) {
-  case NODE_AP:
-    return ltlxba_atom_ok(n->name, prog);
-  case NODE_NOT:
-  case NODE_X:
-  case NODE_X_STRONG:
-  case NODE_F:
-  case NODE_G:
-    return ltlxba_formula_ok(n->arg, prog);
-  case NODE_AND:
-  case NODE_OR:
-  case NODE_IMPL:
-  case NODE_EQUIV:
-  case NODE_U:
-  case NODE_R:
-  case NODE_W:
-  case NODE_M:
-    return ltlxba_formula_ok(n->lhs, prog) && ltlxba_formula_ok(n->rhs, prog);
-  default:
-    return true; // true / false
-  }
+static WalkAction check_atom(const Node *n, void *prog) {
+  return n->kind == NODE_AP && !ltlxba_atom_ok(n->name, prog) ? WALK_STOP
+                                                              : WALK_CHILDREN;
 }
 
 bool spec_validate_ltlxba_atoms(const TlsfSpec *s, const char *prog) {
@@ -664,7 +552,8 @@ bool spec_validate_ltlxba_atoms(const TlsfSpec *s, const char *prog) {
                                 &s->preset,    &s->assert_, &s->guarantee};
   for (size_t l = 0; l < sizeof lists / sizeof lists[0]; l++)
     for (uint32_t i = 0; i < lists[l]->count; i++)
-      if (!ltlxba_formula_ok(lists[l]->formulas[i], prog))
+      if (!ast_preorder(s->arena, lists[l]->formulas[i], check_atom,
+                        (void *)prog))
         return false;
   return true;
 }
