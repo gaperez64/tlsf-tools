@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 
-from golden import Golden
+from golden import Golden, solver_formula
 
 convert, residual, compose, mode = sys.argv[1:]
 gold = Golden("review4-" + mode)
@@ -130,7 +130,8 @@ elif mode in ("comment", "signals"):
                     script = (out / "compose.sh").read_text()
                     encode_moore = not finite and target == "Moore"
                     solver_file = out / ("cluster.0.mealy" if encode_moore else "cluster.0.formula")
-                    assert solver_file.read_text() == quoted(formula, inputs, outputs, encode_moore) + "\n"
+                    expected_solver = solver_formula(quoted(formula, inputs, outputs, encode_moore))
+                    assert solver_file.read_text() == expected_solver + "\n"
                     if mode == "signals":
                         invocation = next(line for line in script.splitlines() if line.startswith("run "))
                         fields = shlex.split(invocation)
@@ -155,7 +156,8 @@ elif mode in ("comment", "signals"):
                                  "--solver", str(solver), "--work-dir", str(out / "work"),
                                  "--output", str(controller), str(source_path))
                     assert result.returncode == (0 if winning else 1), result
-                    assert (out / "work/cluster.0.formula").read_text() == formula + "\n"
+                    expected_solver = solver_formula(quoted(formula, inputs, outputs))
+                    assert (out / "work/cluster.0.formula").read_text() == expected_solver + "\n"
                     if winning:
                         text = controller.read_text()
                         assert text.startswith("aag ") and "i0 c\n" in text and "o0 p\n" in text

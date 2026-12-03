@@ -332,3 +332,5 @@ test('gr1_general_policy', gr1_general_policy)
 env_witness = executable('env_witness', 'env_witness.c',
   c_args: ['-UNDEBUG'], dependencies: tlsf_internal_dep)
 test('env_witness', env_witness)
+
+printer_pairs = executable('printer_pairs', 'printer_pairs.c', dependencies: tlsf_internal_dep)

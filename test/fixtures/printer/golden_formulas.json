@@ -1,0 +1,34 @@
+{
+  "norm-sickert-stage2-2": {
+    "1": "G (req -> (a U G F p))"
+  },
+  "norm-sickert-stage3-1": {
+    "1": "G F (c -> (a W b))",
+    "2": "G F (!c || (a U b)) || F G a"
+  },
+  "norm-sickert-bounded": {
+    "1": "G F (c -> (a W b))",
+    "2": "G F (!c || (a U b)) || F G a"
+  },
+  "assumption-pruning": {
+    "132": "(p W !q) && (G q && G F q -> G (p <-> X p))\n",
+    "133": "(p W !q) && (G q && G F q -> G (p <-> X p))\n"
+  },
+  "decomposition": {
+    "121": "G (F q -> (X p <-> !p))",
+    "123": "G (F q -> (X p <-> !p))",
+    "125": "G (F q -> (X p <-> !p))"
+  },
+  "monitor-game": {
+    "4": "G (!\"controllable_o0\" && true || true && !\"controllable_o1\") && ((!\"controllable_o0\" W \"uncontrollable_i0\" && X !\"uncontrollable_i0\" || !\"uncontrollable_i0\" && X \"uncontrollable_i0\") && G (\"controllable_o0\" && X (!(\"uncontrollable_i0\" && X !\"uncontrollable_i0\" || !\"uncontrollable_i0\" && X \"uncontrollable_i0\") && !\"controllable_o0\") -> X (!\"controllable_o0\" W \"uncontrollable_i0\" && X !\"uncontrollable_i0\" || !\"uncontrollable_i0\" && X \"uncontrollable_i0\")) && G (\"controllable_o0\" && G !(\"uncontrollable_i0\" && X !\"uncontrollable_i0\" || !\"uncontrollable_i0\" && X \"uncontrollable_i0\") -> F !\"controllable_o0\") && G (\"uncontrollable_i0\" && X !\"uncontrollable_i0\" || !\"uncontrollable_i0\" && X \"uncontrollable_i0\" -> F \"controllable_o0\") && ((!\"controllable_o1\" W \"uncontrollable_i1\" && X !\"uncontrollable_i1\" || !\"uncontrollable_i1\" && X \"uncontrollable_i1\") && G (\"controllable_o1\" && X (!(\"uncontrollable_i1\" && X !\"uncontrollable_i1\" || !\"uncontrollable_i1\" && X \"uncontrollable_i1\") && !\"controllable_o1\") -> X (!\"controllable_o1\" W \"uncontrollable_i1\" && X !\"uncontrollable_i1\" || !\"uncontrollable_i1\" && X \"uncontrollable_i1\")) && G (\"controllable_o1\" && G !(\"uncontrollable_i1\" && X !\"uncontrollable_i1\" || !\"uncontrollable_i1\" && X \"uncontrollable_i1\") -> F !\"controllable_o1\") && G (\"uncontrollable_i1\" && X !\"uncontrollable_i1\" || !\"uncontrollable_i1\" && X \"uncontrollable_i1\" -> F \"controllable_o1\")))",
+    "9": "G (!\"controllable_o0\" && true || true && !\"controllable_o1\") && ((!\"controllable_o0\" W \"uncontrollable_i0\") && G (\"controllable_o0\" && X (!\"uncontrollable_i0\" && !\"controllable_o0\") -> X (!\"controllable_o0\" W \"uncontrollable_i0\")) && G (\"controllable_o0\" && G !\"uncontrollable_i0\" -> F !\"controllable_o0\") && G (\"uncontrollable_i0\" -> F \"controllable_o0\") && ((!\"controllable_o1\" W \"uncontrollable_i1\") && G (\"controllable_o1\" && X (!\"uncontrollable_i1\" && !\"controllable_o1\") -> X (!\"controllable_o1\" W \"uncontrollable_i1\")) && G (\"controllable_o1\" && G !\"uncontrollable_i1\" -> F !\"controllable_o1\") && G (\"uncontrollable_i1\" -> F \"controllable_o1\")))",
+    "14": "G (!\"controllable_o0\" && !\"controllable_o1\" && true || (!\"controllable_o0\" && true || true && !\"controllable_o1\") && !\"controllable_o2\") && ((!\"controllable_o0\" W \"uncontrollable_i0\") && G (\"controllable_o0\" && X (!\"uncontrollable_i0\" && !\"controllable_o0\") -> X (!\"controllable_o0\" W \"uncontrollable_i0\")) && G (\"controllable_o0\" && G !\"uncontrollable_i0\" -> F !\"controllable_o0\") && G (\"uncontrollable_i0\" -> F \"controllable_o0\") && ((!\"controllable_o1\" W \"uncontrollable_i1\") && G (\"controllable_o1\" && X (!\"uncontrollable_i1\" && !\"controllable_o1\") -> X (!\"controllable_o1\" W \"uncontrollable_i1\")) && G (\"controllable_o1\" && G !\"uncontrollable_i1\" -> F !\"controllable_o1\") && G (\"uncontrollable_i1\" -> F \"controllable_o1\")) && ((!\"controllable_o2\" W \"uncontrollable_i2\") && G (\"controllable_o2\" && X (!\"uncontrollable_i2\" && !\"controllable_o2\") -> X (!\"controllable_o2\" W \"uncontrollable_i2\")) && G (\"controllable_o2\" && G !\"uncontrollable_i2\" -> F !\"controllable_o2\") && G (\"uncontrollable_i2\" -> F \"controllable_o2\")))",
+    "19": "G (!\"controllable_o0\" && !\"controllable_o1\" && (!\"controllable_o2\" && true || true && !\"controllable_o3\") || (!\"controllable_o0\" && true || true && !\"controllable_o1\") && (!\"controllable_o2\" && !\"controllable_o3\")) && ((!\"controllable_o0\" W \"uncontrollable_i0\") && G (\"controllable_o0\" && X (!\"uncontrollable_i0\" && !\"controllable_o0\") -> X (!\"controllable_o0\" W \"uncontrollable_i0\")) && G (\"controllable_o0\" && G !\"uncontrollable_i0\" -> F !\"controllable_o0\") && G (\"uncontrollable_i0\" -> F \"controllable_o0\") && ((!\"controllable_o1\" W \"uncontrollable_i1\") && G (\"controllable_o1\" && X (!\"uncontrollable_i1\" && !\"controllable_o1\") -> X (!\"controllable_o1\" W \"uncontrollable_i1\")) && G (\"controllable_o1\" && G !\"uncontrollable_i1\" -> F !\"controllable_o1\") && G (\"uncontrollable_i1\" -> F \"controllable_o1\")) && ((!\"controllable_o2\" W \"uncontrollable_i2\") && G (\"controllable_o2\" && X (!\"uncontrollable_i2\" && !\"controllable_o2\") -> X (!\"controllable_o2\" W \"uncontrollable_i2\")) && G (\"controllable_o2\" && G !\"uncontrollable_i2\" -> F !\"controllable_o2\") && G (\"uncontrollable_i2\" -> F \"controllable_o2\")) && ((!\"controllable_o3\" W \"uncontrollable_i3\") && G (\"controllable_o3\" && X (!\"uncontrollable_i3\" && !\"controllable_o3\") -> X (!\"controllable_o3\" W \"uncontrollable_i3\")) && G (\"controllable_o3\" && G !\"uncontrollable_i3\" -> F !\"controllable_o3\") && G (\"uncontrollable_i3\" -> F \"controllable_o3\")))",
+    "44": "G (!\"uncontrollable_i2\" || X ((!\"uncontrollable_i2\" W \"uncontrollable_i0\") || \"uncontrollable_i2\"))",
+    "60": "G (!\"uncontrollable_i3\" || X ((!\"uncontrollable_i3\" W \"uncontrollable_i1\") || \"uncontrollable_i3\"))",
+    "75": "!\"uncontrollable_i2\" W !\"uncontrollable_i0\" && X \"uncontrollable_i0\" || X !\"uncontrollable_i0\" && \"uncontrollable_i0\"",
+    "79": "G (!\"uncontrollable_i2\" || X ((!\"uncontrollable_i2\" W !\"uncontrollable_i0\" && X \"uncontrollable_i0\" || X !\"uncontrollable_i0\" && \"uncontrollable_i0\") || \"uncontrollable_i2\"))",
+    "91": "!\"uncontrollable_i3\" W !\"uncontrollable_i1\" && X \"uncontrollable_i1\" || X !\"uncontrollable_i1\" && \"uncontrollable_i1\"",
+    "95": "G (!\"uncontrollable_i3\" || X ((!\"uncontrollable_i3\" W !\"uncontrollable_i1\" && X \"uncontrollable_i1\" || X !\"uncontrollable_i1\" && \"uncontrollable_i1\") || \"uncontrollable_i3\"))"
+  }
+}

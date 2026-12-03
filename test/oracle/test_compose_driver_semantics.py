@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 
-from golden import Golden
+from golden import Golden, solver_formula
 
 compose, mode = sys.argv[1:]
 gold = Golden("compose-" + mode)
@@ -49,7 +49,7 @@ def check(semantics, target, formula, expected_formula, expected_solver_formula,
             names = "|".join(re.escape(n) for n in ("p", inputs) if n)
             quoted = re.sub(r"\b(?:" + names + r")\b",
                             lambda m: '"' + m[0] + '"', expected_solver_formula)
-            assert encoded.read_text().strip() == quoted
+            assert encoded.read_text().strip() == solver_formula(quoted)
             assert 'run cluster.0.ltl' in script and 'cluster.0.mealy' in script
         gold.artifacts(out)
         # The generated driver must derive status from the selected command,

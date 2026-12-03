@@ -5,4 +5,4 @@ b 0 solved toggle-register
 bc 0 c0
 tog 0 o t
 cert 0 toggle_register
-cl 0 G (t -> X o <-> !o)
+cl 0 G (t -> (X o <-> !o))

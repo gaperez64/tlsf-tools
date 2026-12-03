@@ -6,6 +6,17 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1] / "fixtures" / "golden"
 SCOPING = ROOT.parents[2] / "tools/analysis/tlsf-scoping-110.json"
 
+PRINTER = ROOT.parent / "printer"
+WITHOUT_PARENS = str.maketrans("", "", "()")
+SOLVER_FORMULAS = json.loads((PRINTER / "solver_formulas.json").read_text())
+
+
+def solver_formula(historical):
+    # The archived exports predate fully parenthesized solver input.
+    current = SOLVER_FORMULAS[historical]
+    assert current.translate(WITHOUT_PARENS) == historical.translate(WITHOUT_PARENS)
+    return current
+
 
 class Golden:
     def __init__(self, name):
@@ -19,6 +30,19 @@ class Golden:
             index = patch["index"]
             assert self.records[index:index + len(patch["before"])] == patch["before"]
             self.records[index:index + len(patch["before"])] = patch["after"]
+        # Current Table 1 spellings of formulas in the historical records.
+        spellings = json.loads((PRINTER / "golden_formulas.json").read_text())
+        for index, text in spellings.get(name, {}).items():
+            record = self.records[int(index)]
+            if record[0] in ("verdict", "language"):
+                fields, slot = record[1], 0
+            elif record[0] == "tlsf2ltl":
+                fields, slot = record[1], 1
+            else:
+                assert record[0] in ("original", "normalized")
+                fields, slot = record, 1
+            assert fields[slot].translate(WITHOUT_PARENS) == text.translate(WITHOUT_PARENS)
+            fields[slot] = text
         self.position = 0
 
     def source(self, path):
@@ -61,6 +85,8 @@ class Golden:
                 name = name.rsplit(".", 1)[0] + ".formula"
                 assert name in actual, (self.name, "missing formula artifact", name)
             assert name not in expected, (self.name, "ambiguous historical artifact", name)
+            if name.endswith((".formula", ".mealy")):
+                value = solver_formula(value.rstrip("\n")) + "\n"
             expected[name] = value
         actual.pop("compose.sh", None)
         assert actual == expected, (self.name, self.position, "stable exported artifacts")

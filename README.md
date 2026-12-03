@@ -128,6 +128,14 @@ Mealy→Moore delays outputs. Under finite-word semantics, target adaptation is
 unsupported: `SEMANTICS` and `TARGET` must agree. The adapting CLIs and
 decomposition API reject mismatches; `tlsf_convert` refuses all finite semantics.
 
+All three output dialects follow [TLSF v1.2, Table 1](https://arxiv.org/abs/2303.03839).
+From tightest to loosest the levels are unary `! X X[!] F G`, `&&`, `||`,
+`->` and `<->` together, `W`, `U`, then `R`. Conjunction, disjunction and
+release associate to the left. The arrows, weak until and until associate
+to the right. Mixed implication and equivalence operands keep their parentheses.
+Strong release prints as infix `M`, with parentheses around compound operands
+and around the `M` expression when nested.
+
 Output defaults to `ltlxba`. Use `--parenthesize` when feeding the output to
 another parser. Select `--format ltl|latex` for other spellings. Plain LTL
 preserves identifier case, `@`, and apostrophes. The `ltlxba` format rejects
@@ -147,6 +155,8 @@ residual clusters, semantics/target, GR level, pre-check verdict and trust tags.
 Free C results with `tlsf_decompose_result_free()`; C++ results own their values.
 `tlsf/ast_api.h` and `tlsf/ast_api.hpp` expose opaque expanded trees and a typed
 C++ visitor. See [public headers](include/tlsf) and [examples](examples).
+The API strings `preprocessed_ltl` and cluster `ltl` use the same Table 1
+grouping as the CLI.
 Link with `dependency('tlsf')` or `pkg-config --cflags --static --libs tlsf`.
 
 ## Research synthesis
@@ -206,6 +216,10 @@ git ls-files -z -- '*.[ch]' '*.cc' '*.cpp' '*.hh' '*.hpp' | xargs -0 clang-forma
 clang-tidy -p build src/lib/*.c src/tools/*/*.c
 bench/bench.sh --check
 ```
+
+For the offline printer round trips, set `-Dprinter_corpus=/path/to/corpora`
+at setup. The directory must contain `tlsf-selection-2026` and
+`tlsf-fin-selection-2026`. Run `meson test -C build printer_corpus`.
 
 Use clang-format 22.1.8. CI checks GCC/Clang builds, tests, leaks, 75% line
 coverage and wall-time/RSS regressions. See the [fuzz guide](test/fuzz/README.md)

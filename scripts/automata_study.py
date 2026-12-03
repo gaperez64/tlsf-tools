@@ -293,6 +293,7 @@ def main() -> int:
                     str(tools["tlsf2ltl"]),
                     "--format",
                     "ltlxba",
+                    "--parenthesize",
                     "--output",
                     str(formula),
                     str(normalized),
