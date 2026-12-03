@@ -17,7 +17,9 @@
 #include <stdbool.h>
 #include <stdio.h>
 
-void print_tlsf_formula(FILE *out, const Node *formula);
-void print_tlsf(FILE *out, const TlsfSpec *spec, bool include_global);
+/// Return false on traversal allocation or stream failure.
+[[nodiscard]] bool print_tlsf_formula(FILE *out, const Node *formula);
+[[nodiscard]] bool print_tlsf(FILE *out, const TlsfSpec *spec,
+                              bool include_global);
 
 #endif // TLSF_PRINT_TLSF_H

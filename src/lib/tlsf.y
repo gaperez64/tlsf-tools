@@ -1,7 +1,10 @@
 %{
 /* Clear freed pointers: GLR startup failure otherwise frees a stale pointer. */
 #define YYFREE(p) (free(p), (p) = nullptr)
+/* Deterministic parsing can use the full heap stack for pending operands. */
+#define YYMAXDEPTH glr_max_depth(yystackp)
 /* tlsf.y — TLSF v1.1/v1.2 parser */
+#include <stddef.h>
 #include <stdio.h>
 #include "diagnostic.h"
 #include <stdlib.h>
@@ -27,6 +30,10 @@
 
 /* Emitted into the parser source after YYSTYPE/YYLTYPE are defined. */
 %code {
+  struct yyGLRStack;
+  static ptrdiff_t glr_max_depth(const struct yyGLRStack *stack);
+  static bool limit_split_stack(struct yyGLRStack *stack);
+
   int yylex(YYSTYPE *lval, YYLTYPE *lloc, yyscan_t scanner);
   void yyerror(YYLTYPE *lloc, TlsfParseInput *input, TlsfSpec *spec,
                const char *msg);
@@ -247,16 +254,14 @@
 %define api.pure
 %define parse.error detailed
 
-/* Three shift/reduce conflicts, zero reduce/reduce; no dynamic precedence.
+/* Two shift/reduce conflicts, zero reduce/reduce; no dynamic precedence.
  * LT and LEQ retain a comparison versus the first range-binder delimiter in
  * bound_spec until the later identifier/comparison delimiters decide it.
- * COMMA retains {first,second,...} versus {first,second..last} until '..' or
- * the following comma/brace. If complete parses still tie (e.g. two possible
- * range-binder identifiers), reject explicitly instead of selecting by order.
+ * If two range-binder identifiers both give a complete parse, reject it.
  * Binary/reduction starts are lexically distinct above; case completion and
  * identifier-call '(' use ordinary static precedence. */
 %glr-parser
-%expect 3
+%expect 2
 %expect-rr 0
 
 %param  { TlsfParseInput *input }
@@ -327,7 +332,7 @@
 %type <ival>      lt_or_leq
 %type <sval>      signal_name enum_values
 %type <slist>     ident_list
-%type <node_list> call_arg_list nonempty_expr_list bound_list
+%type <node_list> call_arg_list set_first set_pair set_list bound_list
 
 /* -------------------------------------------------------------------------
  * Operator precedence (lowest → highest): TLSF v1.1 Table 1, p.118.
@@ -948,20 +953,28 @@ expr
 set_literal
   : TOK_LBRACE TOK_RBRACE
     { if (!($$ = mk_set(spec->arena, NODE_SET, nullptr))) YYNOMEM; }
-  | TOK_LBRACE nonempty_expr_list TOK_RBRACE
+  | TOK_LBRACE set_first TOK_RBRACE
     { if (!($$ = mk_set(spec->arena, NODE_SET, $2))) YYNOMEM; }
-  | TOK_LBRACE ltl_expr TOK_COMMA ltl_expr TOK_DOTDOT ltl_expr TOK_RBRACE
-    { Node **xs = node_list_append(spec->arena, nullptr, $2);
-      if (!xs) YYNOMEM;
-      if (!(xs = node_list_append(spec->arena, xs, $4))) YYNOMEM;
-      if (!(xs = node_list_append(spec->arena, xs, $6))) YYNOMEM;
-      if (!($$ = mk_set(spec->arena, NODE_SET_ENUM, xs))) YYNOMEM; }
+  | TOK_LBRACE set_list TOK_RBRACE
+    { if (!($$ = mk_set(spec->arena, NODE_SET, $2))) YYNOMEM; }
+  | TOK_LBRACE set_pair TOK_DOTDOT ltl_expr TOK_RBRACE
+    { Node **xs = node_list_append(spec->arena, $2, $4);
+      if (!xs || !($$ = mk_set(spec->arena, NODE_SET_ENUM, xs))) YYNOMEM; }
   ;
 
-nonempty_expr_list
+set_first
   : ltl_expr
     { if (!($$ = node_list_append(spec->arena, nullptr, $1))) YYNOMEM; }
-  | nonempty_expr_list TOK_COMMA ltl_expr
+  ;
+
+set_pair
+  : set_first TOK_COMMA ltl_expr
+    { if (!($$ = node_list_append(spec->arena, $1, $3))) YYNOMEM; }
+  ;
+
+set_list
+  : set_pair
+  | set_list TOK_COMMA ltl_expr
     { if (!($$ = node_list_append(spec->arena, $1, $3))) YYNOMEM; }
   ;
 
@@ -976,13 +989,14 @@ bound_list
  * node (kind set later by the caller); qbody is filled in afterwards.
  * TLSF §4.7 requires numerical bounds; §4.6 guards belong to function cases. */
 bound_spec
-  : expr lt_or_leq[loS] TOK_IDENT[v] lt_or_leq[hiS] expr
+  : expr[lo] lt_or_leq[loS] %?{ limit_split_stack(yystackp) }
+    TOK_IDENT[v] lt_or_leq[hiS] expr[hi]
     {
       Node *n = ARENA_ALLOC(spec->arena, Node);
       if (!n) YYNOMEM;
       n->qvar = $v;
-      n->qlo = $1;
-      n->qhi = $5;
+      n->qlo = $lo;
+      n->qhi = $hi;
       n->qlo_strict = $loS;
       n->qhi_strict = $hiS;
       $$ = n;
@@ -1011,6 +1025,30 @@ call_arg_list
   ;
 
 %%
+
+/* Bison resolves deferred GLR actions recursively. Keep its original 10,000
+ * item budget above a split, even after a deep deterministic prefix. */
+static ptrdiff_t glr_max_depth(const yyGLRStack *stack) {
+  ptrdiff_t max = YYPTRDIFF_MAXIMUM / (ptrdiff_t)sizeof(yyGLRStackItem);
+  if (stack->yysplitPoint) {
+    ptrdiff_t base = (const yyGLRStackItem *)stack->yysplitPoint - stack->yyitems;
+    ptrdiff_t limit = base + 10000;
+    if (limit < max)
+      return limit;
+  }
+  return max;
+}
+
+/* The immediate predicate runs on the binder branch at either conflict.
+ * A previous deterministic chain may already have grown the allocation. */
+static bool limit_split_stack(yyGLRStack *stack) {
+  ptrdiff_t room = glr_max_depth(stack) - (stack->yynextFree - stack->yyitems);
+  if (room < YYHEADROOM)
+    yyMemoryExhausted(stack);
+  if (room < stack->yyspaceLeft)
+    stack->yyspaceLeft = room;
+  return true;
+}
 
 /* =========================================================================
  * Error reporting

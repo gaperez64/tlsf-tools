@@ -34,7 +34,8 @@ static inline Node *make_binary(NodePool *p, NodeKind k, Node *l, Node *r) {
   return pool_intern(p, &(Node){.kind = k, .lhs = l, .rhs = r});
 }
 
-bool has_boolean_absorber(const Node *n, NodeKind parent, bool finite);
+bool has_boolean_absorber(NodePool *p, const Node *n, NodeKind parent,
+                          bool finite);
 
 static inline bool boolean_absorber(NodeKind op, NodeKind child) {
   return (op == NODE_AND && child == NODE_FALSE) ||

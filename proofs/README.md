@@ -141,20 +141,20 @@ High-level expansion and infinite-word Sickert soundness remain unproved.
 
 | C source in this worktree | Lean correspondence |
 | --- | --- |
-| `src/lib/nnf.c:7–92` | `to_nnf`, `nnf_sat`, `nnf_exact`. Weak simplification checks for a constant Boolean absorber using the constant folds in `simplify_exact` |
-| `src/lib/rewrite.c:31–168` | Structural `DecidableEq (Formula α)`, `simplify_weak_local`, `simplify_exact`; finite weak-X-false guard at lines 86–92 |
-| `src/lib/rewrite.c:171–270` | `globally_form_exact`, `weakUntil_false_right` and the finite G, W and R endpoint theorems. `weakUntil_disjunct`, `release_conjunct` and `weakUntil_complement` cover the local folds before the diagnostic |
-| `src/lib/rewrite.h:39–63`; `src/lib/rewrite.c:220–311` | `Flags`, ordered `apply_local`, `apply_local_exact` |
-| `src/lib/rewrite.c:313–352` | `bottom_up`, `rw_pass`, `rw_pass_exact`; atom cases bypass local rewriting. `globally_idem` covers the early fold of nested G |
-| `src/lib/rewrite.c:11,355–459` | `RW_FIXPOINT_CAP = 200`, `rewrite_loop`, `apply_rewrites`, `apply_rewrites_exact` for the candidate tree. When weak simplification is active, the driver folds the tree before expanding excluded R and W. C checks the surviving operators before returning the tree |
-| `src/lib/rewrite.c:480–516` | `rewrite_decompose`, `conjoin`, `decompose_sat`, `decompose_exact` |
+| `src/lib/nnf.c:8–120` | `to_nnf`, `nnf_sat`, `nnf_exact`. Weak simplification checks for a constant Boolean absorber using the constant folds in `simplify_exact` |
+| `src/lib/rewrite.c:32–169` | Structural `DecidableEq (Formula α)`, `simplify_weak_local`, `simplify_exact`; finite weak-X-false guard at lines 87–93 |
+| `src/lib/rewrite.c:172–280` | `globally_form_exact`, `weakUntil_false_right` and the finite G, W and R endpoint theorems. `weakUntil_disjunct`, `release_conjunct` and `weakUntil_complement` cover the local folds before the diagnostic |
+| `src/lib/rewrite.h:39–63`; `src/lib/rewrite.c:229–320` | `Flags`, ordered `apply_local`, `apply_local_exact` |
+| `src/lib/rewrite.c:322–384` | `bottom_up`, `rw_pass`, `rw_pass_exact`; atom cases bypass local rewriting. `globally_idem` covers the early fold of nested G |
+| `src/lib/rewrite.c:12,387–502` | `RW_FIXPOINT_CAP = 200`, `rewrite_loop`, `apply_rewrites`, `apply_rewrites_exact` for the candidate tree. When weak simplification is active, the driver folds the tree before expanding excluded R and W. C checks the surviving operators before returning the tree |
+| `src/lib/rewrite.c:523–565` | `rewrite_decompose`, `conjoin`, `decompose_sat`, `decompose_exact` |
 | `src/lib/normalize.c:761–854` | `pre_local`, `pre_walk`, `pre_weak`, `pre_weak_exact` on expanded constructors; local indexed reconstruction is covered by NextStrength |
 | `src/lib/normalize.c:628–701` | `NextStrength.indexed`, `weakUnary`, `preIndexedX`; `preIndexedX_lower` and branch equivalences |
 | `src/lib/normalize.c:860–892` | `pre_spine_split`, `pre_spine_split_exact` on the core; local indexed distribution is covered by NextStrength |
 | `src/lib/normalize.c:84–138,390–406` | Temporal RULES identities; `SickertRule.equivalence_finite` and `finite_rule_allowed` model the finite-admission projection |
 | `src/lib/normalize.c:1008–1017` | `or_to_impl` and named response/guarded-next identities, valid in both operand orders by disjunction commutativity |
 | `src/lib/normalize.c:1376–1402` | Finite mode propagated to NNF, weak and route-safe rewrites; supported passes compose by `ExactOn.trans` |
-| `src/lib/print_ltlxba.c:232–240` | Trusted printer correspondence: NODE_X is weak X and NODE_X_STRONG uses X[!] for finite rendering |
+| `src/lib/print_ltlxba.c:201–202` | Trusted printer correspondence: NODE_X is weak X and NODE_X_STRONG uses X[!] for finite rendering |
 
 ## Set deduplication
 
@@ -179,7 +179,7 @@ resource limits may reject additional inputs.
 | --- | --- |
 | `src/lib/tlsf.l` (`INT`, integer action) | `Digits`, `decimal`, `lex`; `integer_literal_116` calls the generated lexer, including stale `errno`, the unsigned-64 overflow boundary and long leading-zero spellings |
 | `src/lib/tlsf.y` (`TOK_INTEGER`, unary `TOK_MINUS`, `TOK_MIN_MAGNITUDE`, parentheses) | `Syntax`, `parse`, `parse_exact`, explicit minimum/rejection lemmas; C unit inspects actual parsed node kinds and children |
-| `src/lib/expand.c` (`eval_int`, `NODE_INT`/`NODE_INT_NEG`) | `checked`, `eval`, `decode_exact`; unit checks payloads and negation overflow |
+| `src/lib/expand.c` (`eval_int`, `eval_scalar_chain` for `NODE_INT_NEG`) | `checked`, `eval`, `decode_exact`; unit checks payloads and negation overflow |
 | `src/lib/expand.c` (`eval_domain`) | `endpoints`, `values`, `domainValues`, membership/safety lemmas; unit compares every enumerated member of tiny extreme, middle, singleton and inverted domains under all four strictness combinations |
 | `test/cli/check_integer_literal.py` | Issue reproducer and adjacent singleton ranges, direct/zero-prefixed/comment-separated/arithmetic minimum spellings, reprinting and pre-bounded normalization, rejection diagnostics and empty stdout, under both word kinds |
 
@@ -191,7 +191,7 @@ signed-64, including prefixes later cancelled or multiplied by zero.
 
 | C source / executable check | Lean correspondence |
 | --- | --- |
-| `src/lib/expand.c` (`eval_int`, negation and binary operator switch) | `operation`, `Allowed`, `apply_iff`, `eval_iff`, `eval_exact`, `eval_rejects` |
+| `src/lib/expand.c` (`eval_int`, `eval_scalar_chain`, `eval_binary`) | `operation`, `Allowed`, `apply_iff`, `eval_iff`, `eval_exact`, `eval_rejects` |
 | `src/lib/expand.c` (`eval_domain`) | `evalDomain`, `eval_domain_exact`, `domain_rejects_endpoint`; reuses #116 endpoint/list safety |
 | `src/lib/expand.c` (`bind_reduction_body`, `eval_int_reduction`) | `bind`, `evalFold`, `FoldDefined`, `evalFold_iff`, `eval_range_reduction`, `sum_exact`, `product_exact` |
 | `src/lib/expand.c` (`expand_quantifier`, `eval_set_reduction`) | `formulaReduce`, `setReduce`, the four Boolean/set fold exactness results and `six_empty_cases` |
@@ -253,11 +253,11 @@ sources move; historical source hashes do not replace this check.
 | C source in this working tree | Lean port / correspondence obligation |
 | --- | --- |
 | `src/lib/ast_query.h:14–35,52–79`; `src/lib/cover.c:33–68` | `Formula`, `Formula.atoms`, `Boolean`, `isIn`; cover support must match the expanded formula |
-| `src/lib/expand.c:737–865` | Field census, `HNode`, `HNodes`, `structEq`, `structEq_eq`, `nodesEq_eq`; enforced by `set_dedup` and `set_dedup_field_inventory` |
-| `src/lib/expand.c:867–908,998–1012` | Formula identity keys / duplicate removal: equal core implies `coreEq_denotation`, `dedup_core_conj`, `dedup_core_disj`; C lowering correspondence remains trusted |
-| `src/lib/expand.c:1155–1183,1282–1342,1376–1392` | Stored-element substitution and repeated pattern captures: `structEq_eq`, `structEq_substitution`; no change to pattern equality |
-| `src/lib/expand.c:1530–1578,1703–1818` | Core/indexed-next/range/ITE port: `lower`, `indexedNext`, `boundedRange`, `literalRange`; `issue108_terminal`, `issue108_denotations_differ`, `issue110_next_sugar` |
-| `src/lib/normalize.c:628–701`; `src/lib/expand.c:1729–1754` | `NextStrength.preIndexedX_lower`, `preIndexedX_sat`: guarded pre-indexed-X reduction preserves exact expanded weak/strong sequences; expansion execution remains trusted |
+| `src/lib/expand.c:827–970` | Field census, `HNode`, `HNodes`, `structEq`, `structEq_eq`, `nodesEq_eq`; enforced by `set_dedup` and `set_dedup_field_inventory` |
+| `src/lib/expand.c:972–1025,1120–1136` | Formula identity keys / duplicate removal: equal core implies `coreEq_denotation`, `dedup_core_conj`, `dedup_core_disj`; C lowering correspondence remains trusted |
+| `src/lib/expand.c:1317–1347,1372–1424,1446–1514` | Stored-element substitution and repeated pattern captures: `structEq_eq`, `structEq_substitution`; no change to pattern equality |
+| `src/lib/expand.c:1813–1960,2115–2129` | Core/indexed-next/range/ITE port: `lower`, `indexedNext`, `boundedRange`, `literalRange`; `issue108_terminal`, `issue108_denotations_differ`, `issue110_next_sugar` |
+| `src/lib/normalize.c:628–701`; `src/lib/expand.c:1813–1824,1834–1848` | `NextStrength.preIndexedX_lower`, `preIndexedX_sat`: guarded pre-indexed-X reduction preserves exact expanded weak/strong sequences; expansion execution remains trusted |
 | `src/lib/templates.c:72–136` | `subst`, `setLetter`, `setWord`, `sat_subst`, `subst_absent` |
 | `src/lib/recognize.c` (`match_definition`); `src/lib/templates_certify.c` (`certify_definition`) | `Definition.entry`, `flip`, `Admissible.outputs`, `Admissible.boolean`; the certifier rejects every temporal theta using `ast_has_temporal` |
 | `src/lib/templates.c:316–377,518–533` | `Ranked`, `Admissible.ranked`; accepted decoder dependency graph has a bounded topological rank |
@@ -273,8 +273,8 @@ sources move; historical source hashes do not replace this check.
 | `src/lib/env_witness.c:90–188` | Lasso successor and least/greatest fixed points implement `Sat none`; REQUIRE holds at every reachable position, INITIALLY/ASSUMPTIONS at zero; `environment_sat_iff` in `proofs/TlsfProofs/Pruning.lean:11–27` |
 | `src/lib/env_witness.c:190–229`; `src/lib/env_witness.h:6–7` | Only a completed positive witness check returns SATISFIABLE; `envSat_of_word` in `proofs/TlsfProofs/Pruning.lean:29–31` supplies `EnvSat` for `prune_realizable`; incomplete search keeps D |
 | `src/lib/residual.c:243–348` | `Clustered`, `owner`, `clusters_realizable`; union-find gives disjoint output classes; the finite/output-dependent fallback keeps a single game |
-| `src/lib/print_ltlxba.c:232–240`; `src/lib/nnf.c:25–28,64–66` | `Sat` for `next` and `strongNext`, `next_neg_dual`, `strong_next_neg_dual` |
-| `src/lib/rewrite.c:86–99`; `src/lib/normalize.c:825–830` | `issue85_weak_next`, `issue85_negation`; finite next must retain its terminal behavior |
+| `src/lib/print_ltlxba.c:201–202`; `src/lib/nnf.c:26–29,100–102` | `Sat` for `next` and `strongNext`, `next_neg_dual`, `strong_next_neg_dual` |
+| `src/lib/rewrite.c:87–100`; `src/lib/normalize.c:825–830` | `issue85_weak_next`, `issue85_negation`; finite next must retain its terminal behavior |
 | `src/lib/decompose.c:66–72` | `elim_realizable_inf`, `elim_realizable_fin`, `clusters_realizable` delimit the mathematical basis of exactness |
 
 | C source | Lean correspondence |

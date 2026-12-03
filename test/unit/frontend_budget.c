@@ -2,6 +2,7 @@
 // Exercise allocation-free stages directly, as well as the shared pipeline.
 #include "../../src/lib/expand.c"
 #include "../../src/lib/provenance.c"
+#include "tlsf/pipeline.h"
 #include <stdlib.h>
 
 typedef struct {
@@ -87,6 +88,25 @@ static void comparisons(void) {
   arena_set_budget(a, stop_budget, &stop);
   assert(value_equal(a, &lv, &rv) == -1);
   assert(stop.polls == 2 && stop.allocations == 0);
+  arena_free(a);
+
+  // A mismatch leaves pending siblings. The next comparison starts empty and
+  // can finish in the same spill buffer with further allocation disabled.
+  a = arena_new(128);
+  assert(a);
+  Node left[65] = {{.kind = NODE_TRUE}}, right[65] = {{.kind = NODE_FALSE}};
+  for (unsigned i = 1; i < 65; i++) {
+    left[i] = (Node){.kind = NODE_AND, .lhs = &left[i - 1], .rhs = &left[0]};
+    right[i] = (Node){.kind = NODE_AND, .lhs = &right[i - 1], .rhs = &left[0]};
+  }
+  right[64].rhs = &right[0];
+  assert(!node_structural_equal(a, &left[64], &right[64]) && !arena_failed(a));
+  used = a->head->used;
+  right[1].lhs = right[64].rhs = &left[0];
+  stop = (Stop){.max_allocation = 1};
+  arena_set_budget(a, stop_budget, &stop);
+  assert(node_structural_equal(a, &left[64], &right[64]));
+  assert(!stop.allocations && a->head->used == used);
   arena_free(a);
 }
 
@@ -235,9 +255,14 @@ static void strings_and_printing(void) {
         (Node){.kind = NODE_OR, .lhs = &nodes[i - 1], .rhs = &nodes[i - 1]};
   stop = (Stop){.stop = 2};
   arena_set_budget(a, stop_budget, &stop);
-  print_tlsf_formula_checked(out, &nodes[15], a);
+  assert(!print_tlsf_formula_checked(out, &nodes[15], a));
   assert(stop.polls == 2 && !stop.allocations && a->failed);
   arena_free(a);
+  assert(print_tlsf_formula(out, &nodes[0]));
+  fclose(out);
+
+  out = fopen("/dev/null", "r");
+  assert(out && !print_tlsf_formula(out, &nodes[0]));
   fclose(out);
 }
 
@@ -260,6 +285,39 @@ static void temporary_storage(void) {
     fputs("test", out);
   assert(fclose(out) != 0 && arena_failed(a) && !bytes);
   arena_free(a);
+}
+
+static void semantics_budget(void) {
+  FILE *in = tmpfile();
+  assert(in);
+  fputs("INFO { SEMANTICS: Mealy TARGET: Mealy } MAIN { GUARANTEES {", in);
+  // One stack spill per formula, enough to reach a budget poll in validation.
+  for (unsigned i = 0; i < 4097; ++i) {
+    for (unsigned j = 0; j < 17; ++j)
+      fputs("p && ", in);
+    fputs("p;", in);
+  }
+  fputs("} }", in);
+  rewind(in);
+  Stop stop = {0};
+  TlsfSpec *spec =
+      spec_parse_budgeted(in, "frontend-budget", stop_budget, &stop);
+  assert(spec);
+  spec_free(spec);
+
+  // Allow the same parse, then cancel on the validator's first budget charge.
+  stop =
+      (Stop){.stop = stop.polls + 1, .stop_allocations = stop.allocations + 1};
+  TlsfPipelineError error;
+  TlsfPipelineOptions opts = {.error = &error,
+                              .frontend_cancelled = stop_budget,
+                              .frontend_cancel_ctx = &stop};
+  rewind(in);
+  assert(!tlsf_pipeline_load(in, &opts));
+  assert(error.status == TLSF_PIPELINE_LIMIT &&
+         !strcmp(error.stage, "semantics"));
+  assert(strstr(error.message, "out of memory"));
+  fclose(in);
 }
 
 static void generated_trees(void) {
@@ -299,6 +357,7 @@ int main(void) {
   provenance_stages();
   strings_and_printing();
   temporary_storage();
+  semantics_budget();
   generated_trees();
   return 0;
 }

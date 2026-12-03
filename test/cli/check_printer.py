@@ -88,15 +88,17 @@ def operator_pairs(probe):
         check(minimal, full, True)
 
 
-def files(directory, flags, deletions, expected=None):
+def files(directory, flags, deletions, expected=None, required=()):
     counts = Counter()
     sources = sorted(directory.rglob("*.tlsf"))
     assert sources, f"no TLSF files in {directory}"
+    assert set(required).issubset(sources), f"missing required fixture in {directory}"
     for source in sources:
         try:
             minimal = run([convert, *flags, source])
             full = run([convert, "--parenthesize", *flags, source])
             if minimal.returncode == full.returncode == 1:
+                assert source not in required, minimal.stderr
                 assert minimal.stderr == full.stderr and not (minimal.stdout or full.stdout)
                 if not deletions:
                     print(f"{source.name} {flags}: {minimal.stderr.strip()}")
@@ -143,7 +145,7 @@ def fixture_outputs(build):
 
 if args[0] == "--corpus":
     failures = 0
-    for name, expected in (("tlsf-selection-2026", 1586), ("tlsf-fin-selection-2026", 632)):
+    for name, expected in (("tlsf-selection-2026", 1586), ("tlsf-fin-selection-2026", 748)):
         for flags in ([], ["--weak-simplify"], ["--no-weak-until"],
                       ["--no-finally", "--no-globally"]):
             failures += files(Path(args[1]) / name, flags, False, expected)
@@ -151,6 +153,7 @@ if args[0] == "--corpus":
 
 operator_pairs(args[0])
 fixture_outputs(Path(args[1]))
-failures = files(fixtures.parent, ["--format", "ltl"], True)
+failures = files(fixtures.parent, ["--format", "ltl"], True,
+                 required=[fixtures / "printer/nim_pb_01_01_pe_.tlsf"])
 failures += files(fixtures.parents[1] / "bench/specs", ["--format", "ltl"], False)
 sys.exit(bool(failures))

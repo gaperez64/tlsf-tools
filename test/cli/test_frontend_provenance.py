@@ -51,6 +51,18 @@ def make_provenance(tool: pathlib.Path, source: pathlib.Path,
     return data, basic
 
 
+def test_deep_width(tool: pathlib.Path, directory: pathlib.Path) -> None:
+    source = directory / "deep-width.tlsf"
+    width = "n" + " + 0" * 80
+    source.write_text("INFO { SEMANTICS: Mealy TARGET: Mealy } "
+                      "GLOBAL { PARAMETERS { n = 1; } } "
+                      f"MAIN {{ INPUTS {{ p[0..{width}]; }} GUARANTEES {{ p[0]; }} }}")
+    data, _ = make_provenance(tool, source, directory)
+    assert [(s["name"], s["width_parameter_ids"]) for s in data["signals"]] == [
+        ("p_0", [1]), ("p_1", [1])]
+    assert all(s["width_binding_complete"] is True for s in data["signals"])
+
+
 def test_colliding_signals(tool: pathlib.Path, directory: pathlib.Path) -> None:
     source = directory / "colliding-signals.tlsf"
     source.write_text('''INFO {
@@ -196,6 +208,7 @@ def main() -> None:
     sources = (sample(args.corpus) if args.corpus else
                [CASES / "expand_demo.tlsf", CASES / "ranges.tlsf"])
     with tempfile.TemporaryDirectory(dir=args.tlsf2tlsf.parent) as root:
+        test_deep_width(args.tlsf2tlsf, pathlib.Path(root))
         test_colliding_signals(args.tlsf2tlsf, pathlib.Path(root))
         for i, source in enumerate(sources):
             directory = pathlib.Path(root) / str(i)

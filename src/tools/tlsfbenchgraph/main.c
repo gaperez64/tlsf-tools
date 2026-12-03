@@ -244,12 +244,10 @@ static void measure_residual(TlsfSpec *spec, ConstraintCover *cov,
   bool *seen = calloc(A ? A : 1, sizeof(bool));
   bool *any_out = calloc(A ? A : 1, sizeof(bool));
   uint32_t *key = malloc((N ? N : 1) * sizeof(uint32_t));
+  uint32_t *keys = nullptr;
   if (!rf || !seen || !any_out || !key) {
-    free(rf);
-    free(seen);
-    free(any_out);
-    free(key);
-    return;
+    m->ok = false;
+    goto done;
   }
   for (uint32_t i = 0; i < N; i++) {
     if (!comp->residual_constraint[i])
@@ -260,11 +258,14 @@ static void measure_residual(TlsfSpec *spec, ConstraintCover *cov,
         spec->arena, (Node *)f,
         RW_SIMPLIFY_WEAK |
             (semantics_is_finite(spec->info.semantics) ? RW_FINITE : 0));
+    if (!f) {
+      m->ok = false;
+      goto done;
+    }
     if (f->kind != NODE_TRUE)
       rf[i] = f;
   }
 
-  uint32_t *keys = nullptr;
   uint32_t K = residual_cluster_keys(cov, rf, N, key, &keys);
   m->residual_clusters = K;
   for (uint32_t k = 0; k < K; k++) {
@@ -292,6 +293,7 @@ static void measure_residual(TlsfSpec *spec, ConstraintCover *cov,
   }
   for (uint32_t a = 0; a < A; a++)
     m->residual_outputs += any_out[a] ? 1 : 0;
+done:
   free(rf);
   free(seen);
   free(any_out);
@@ -415,6 +417,8 @@ static Metrics measure(const char *path, bool split, const char *pre_norm,
   csnf_composition_free(comp);
   csnf_free(csnf);
   m.comp = largest_output_component(cov);
+  if (arena_failed(spec->arena))
+    m.ok = false;
 
   spec_free(spec);
   return m;

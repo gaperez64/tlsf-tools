@@ -11,6 +11,7 @@ typedef struct ArenaSlab {
 
 struct ArenaSlabArena {
   ArenaSlab *head;
+  struct WorkBuffer *work_buffers;
   size_t default_slab;
   bool failed;
   int (*cancelled)(void *, size_t);

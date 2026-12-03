@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "provenance.h"
 #include "arena_budget.h"
+#include "ast_walk.h"
 #include "frontend_stream.h"
 #include "spec_internal.h"
 
@@ -17,111 +18,45 @@ static char *formula_text(Arena *arena, const Node *node) {
   FILE *stream = frontend_memstream(arena, &buf, &size);
   if (!stream)
     return nullptr;
-  if (arena->cancelled)
-    print_tlsf_formula_checked(stream, node, arena);
-  else
-    print_tlsf_formula(stream, node);
-  if (fclose(stream) != 0) {
+  bool printed = print_tlsf_formula_checked(stream, node, arena);
+  if (fclose(stream) != 0 || !printed || arena_failed(arena)) {
     free(buf);
     return nullptr;
   }
   return buf;
 }
 
-static bool contains_definition_call(const Node *node) {
-  if (!node)
-    return false;
-  switch (node->kind) {
-  case NODE_DEF_CALL:
-    return true;
-  case NODE_TRUE:
-  case NODE_FALSE:
-  case NODE_INT:
-  case NODE_AP:
-  case NODE_INT_VAR:
-  case NODE_SIZEOF:
-    return false;
-  case NODE_BUS_INDEX:
-    return contains_definition_call(node->bus_index);
-  case NODE_INT_NEG:
-  case NODE_SET_SIZE:
-  case NODE_SET_MIN:
-  case NODE_SET_MAX:
-    return contains_definition_call(node->arg);
-  case NODE_ITE:
-    return contains_definition_call(node->if_cond) ||
-           contains_definition_call(node->if_then) ||
-           contains_definition_call(node->if_else);
-  case NODE_SET:
-  case NODE_SET_ENUM:
-    for (uint16_t i = 0; i < node->set_size; i++)
-      if (contains_definition_call(node->set_elems[i]))
-        return true;
-    return false;
-  case NODE_SUM:
-  case NODE_PRODUCT:
-  case NODE_SET_BIG_UNION:
-  case NODE_SET_BIG_INTER:
-  case NODE_FORALL:
-  case NODE_EXISTS:
-  case NODE_G_RANGE:
-  case NODE_F_RANGE:
-    return contains_definition_call(node->qlo) ||
-           contains_definition_call(node->qhi) ||
-           contains_definition_call(node->qset) ||
-           contains_definition_call(node->qbody);
-  default:
-    return contains_definition_call(node->lhs) ||
-           contains_definition_call(node->rhs);
-  }
+static WalkAction check_definition_call(const Node *node, void *ctx) {
+  return node->kind == NODE_DEF_CALL ? WALK_STOP : WALK_CHILDREN;
 }
 
-static void mark_aps(Arena *arena, const Node *node, const SignalDecl *inputs,
-                     uint32_t ninputs, const SignalDecl *outputs,
-                     uint32_t noutputs, bool *used, bool *unresolved) {
-  if (!node || !arena_check_budget(arena, 0))
-    return;
-  switch (node->kind) {
-  case NODE_AP: {
-    uint32_t matches = 0;
-    for (uint32_t i = 0; i < ninputs; i++) {
-      if (!arena_check_budget(arena, 0))
-        return;
-      if (strcmp(inputs[i].name, node->name) == 0) {
-        used[i] = true;
-        matches++;
+typedef struct {
+  const TlsfSpec *spec;
+  bool *used;
+  bool unresolved;
+} SignalRefs;
+
+static WalkAction mark_atom(const Node *node, void *ctx) {
+  SignalRefs *refs = ctx;
+  const TlsfSpec *spec = refs->spec;
+  if (!arena_check_budget(spec->arena, 0))
+    return WALK_STOP;
+  if (node->kind == NODE_AP) {
+    unsigned matches = 0;
+    for (uint32_t i = 0; i < spec->input_count + spec->output_count; i++) {
+      if (!arena_check_budget(spec->arena, 0))
+        return WALK_STOP;
+      const SignalDecl *sig = i < spec->input_count
+                                  ? &spec->inputs[i]
+                                  : &spec->outputs[i - spec->input_count];
+      if (!strcmp(sig->name, node->name)) {
+        refs->used[i] = true;
+        ++matches;
       }
     }
-    for (uint32_t i = 0; i < noutputs; i++) {
-      if (!arena_check_budget(arena, 0))
-        return;
-      if (strcmp(outputs[i].name, node->name) == 0) {
-        used[ninputs + i] = true;
-        matches++;
-      }
-    }
-    if (matches != 1)
-      *unresolved = true;
-    return;
+    refs->unresolved |= matches != 1;
   }
-  case NODE_TRUE:
-  case NODE_FALSE:
-    return;
-  case NODE_NOT:
-  case NODE_X:
-  case NODE_X_STRONG:
-  case NODE_F:
-  case NODE_G:
-    mark_aps(arena, node->arg, inputs, ninputs, outputs, noutputs, used,
-             unresolved);
-    return;
-  default:
-    mark_aps(arena, node->lhs, inputs, ninputs, outputs, noutputs, used,
-             unresolved);
-    mark_aps(arena, node->rhs, inputs, ninputs, outputs, noutputs, used,
-             unresolved);
-    return;
-  }
+  return WALK_CHILDREN;
 }
 
 // Resolve integer leaves through source definitions to parameter declarations.
@@ -145,123 +80,123 @@ typedef struct {
 } WidthSource;
 
 static bool width_dependencies(const Node *node, const WidthSource *spec,
-                               const WidthEnv *env, bool *used,
-                               unsigned depth) {
-  if (!node)
-    return true;
-  if (!arena_check_budget(spec->arena, 0) || depth > 64)
-    return false;
-  switch (node->kind) {
-  case NODE_INT:
-  case NODE_TRUE:
-  case NODE_FALSE:
-    return true;
-  case NODE_INT_VAR:
-  case NODE_AP: {
-    // Definitions are top-level: their bodies see their own formals and
-    // global parameters, not formals from the definition that called them.
-    if (env)
-      for (uint16_t i = 0; i < env->definition->param_count; i++) {
-        if (spec->value_capture && !arena_check_budget(spec->arena, 0))
-          return false;
-        if (node->name == env->definition->params[i])
-          return width_dependencies(env->actuals[i], spec, env->parent, used,
-                                    depth + 1);
-      }
-    if (!env && spec->bound) {
-      if (spec->bound(spec->arena, spec->scope, node->name))
-        return true;
-      if (arena_failed(spec->arena))
-        return false;
-    }
-    for (uint16_t i = 0; i < spec->param_count; i++) {
-      if (spec->value_capture && !arena_check_budget(spec->arena, 0))
-        return false;
-      if (node->name == spec->params[i].name) {
-        used[i] = true;
-        return true;
-      }
-    }
-    for (uint16_t i = 0; i < spec->def_count; i++) {
-      if (spec->value_capture && !arena_check_budget(spec->arena, 0))
-        return false;
-      if (spec->defs[i].param_count == 0 && node->name == spec->defs[i].name) {
-        const WidthEnv nested = {env, &spec->defs[i], nullptr};
-        for (const WidthEnv *parent = env; parent; parent = parent->parent) {
+                               const WidthEnv *env, bool *used) {
+  typedef struct {
+    const Node *node;
+    const WidthEnv *env;
+  } Edge;
+  WORK_STACK(Edge, pending);
+  for (;;) {
+    if (!node)
+      goto finished;
+    if (!arena_check_budget(spec->arena, 0))
+      return false;
+    switch (node->kind) {
+    case NODE_INT:
+    case NODE_TRUE:
+    case NODE_FALSE:
+      break;
+    case NODE_AP:
+    case NODE_INT_VAR:
+      if (env)
+        for (uint16_t i = 0; i < env->definition->param_count; i++) {
           if (spec->value_capture && !arena_check_budget(spec->arena, 0))
             return false;
-          if (parent->definition == nested.definition)
-            return false;
+          if (node->name == env->definition->params[i]) {
+            node = env->actuals[i];
+            env = env->parent;
+            goto descend;
+          }
         }
-        return width_dependencies(spec->defs[i].body, spec, &nested, used,
-                                  depth + 1);
-      }
-    }
-    return false;
-  }
-  case NODE_DEF_CALL: {
-    const DefDecl *definition = nullptr;
-    for (uint16_t i = 0; i < spec->def_count; i++) {
-      if (spec->value_capture && !arena_check_budget(spec->arena, 0))
-        return false;
-      if (spec->defs[i].param_count == node->call_argc &&
-          node->callee == spec->defs[i].name) {
-        definition = &spec->defs[i];
-        break;
-      }
-    }
-    if (!definition)
-      return false;
-    for (const WidthEnv *parent = env; parent; parent = parent->parent) {
-      if (spec->value_capture && !arena_check_budget(spec->arena, 0))
-        return false;
-      if (parent->definition == definition) {
-        if (!spec->value_capture)
+      if (!env && spec->bound) {
+        if (spec->bound(spec->arena, spec->scope, node->name))
+          break;
+        if (arena_failed(spec->arena))
           return false;
-        // The enclosing visit accounts for the recursive body. Account for
-        // new parameter dependencies introduced by this call's actuals.
-        for (uint16_t i = 0; i < node->call_argc; i++)
-          if (!width_dependencies(node->call_args[i], spec, env, used,
-                                  depth + 1))
-            return false;
-        return true;
       }
-    }
-    const WidthEnv nested = {env, definition, node->call_args};
-    return width_dependencies(definition->body, spec, &nested, used, depth + 1);
-  }
-  case NODE_INT_NEG:
-  case NODE_NOT:
-    return width_dependencies(node->arg, spec, env, used, depth + 1);
-  case NODE_INT_ADD:
-  case NODE_INT_SUB:
-  case NODE_INT_MUL:
-  case NODE_INT_DIV:
-  case NODE_INT_MOD:
-  case NODE_CMP_EQ:
-  case NODE_CMP_NE:
-  case NODE_CMP_LT:
-  case NODE_CMP_LE:
-  case NODE_CMP_GT:
-  case NODE_CMP_GE:
-  case NODE_AND:
-  case NODE_OR:
-    return width_dependencies(node->lhs, spec, env, used, depth + 1) &&
-           width_dependencies(node->rhs, spec, env, used, depth + 1);
-  case NODE_ITE:
-    return width_dependencies(node->if_cond, spec, env, used, depth + 1) &&
-           width_dependencies(node->if_then, spec, env, used, depth + 1) &&
-           width_dependencies(node->if_else, spec, env, used, depth + 1);
-  case NODE_SET:
-  case NODE_SET_ENUM:
-    if (!spec->value_capture)
-      return false;
-    for (uint16_t i = 0; i < node->set_size; i++)
-      if (!width_dependencies(node->set_elems[i], spec, env, used, depth + 1))
+      for (uint16_t i = 0; i < spec->param_count; i++) {
+        if (spec->value_capture && !arena_check_budget(spec->arena, 0))
+          return false;
+        if (node->name == spec->params[i].name) {
+          used[i] = true;
+          goto finished;
+        }
+      }
+      [[fallthrough]];
+    case NODE_DEF_CALL: {
+      bool call = node->kind == NODE_DEF_CALL;
+      const DefDecl *def = nullptr;
+      for (uint16_t i = 0; i < spec->def_count; i++) {
+        if (spec->value_capture && !arena_check_budget(spec->arena, 0))
+          return false;
+        if (spec->defs[i].name == node->name &&
+            spec->defs[i].param_count == (call ? node->call_argc : 0)) {
+          def = &spec->defs[i];
+          break;
+        }
+      }
+      if (!def)
         return false;
-    return true;
-  default:
-    return false;
+      for (const WidthEnv *p = env; p; p = p->parent) {
+        if (spec->value_capture && !arena_check_budget(spec->arena, 0))
+          return false;
+        if (p->definition == def) {
+          if (!call || !spec->value_capture)
+            return false;
+          // The active call already accounts for this body's dependencies.
+          goto children;
+        }
+      }
+      WidthEnv *nested = ARENA_ALLOC(spec->arena, WidthEnv);
+      if (!nested)
+        return false;
+      *nested = (WidthEnv){env, def, call ? node->call_args : nullptr};
+      env = nested;
+      node = def->body;
+      continue;
+    }
+    case NODE_SET:
+    case NODE_SET_ENUM:
+      if (!spec->value_capture)
+        return false;
+      [[fallthrough]];
+    case NODE_INT_NEG:
+    case NODE_NOT:
+    case NODE_INT_ADD:
+    case NODE_INT_SUB:
+    case NODE_INT_MUL:
+    case NODE_INT_DIV:
+    case NODE_INT_MOD:
+    case NODE_CMP_EQ:
+    case NODE_CMP_NE:
+    case NODE_CMP_LT:
+    case NODE_CMP_LE:
+    case NODE_CMP_GT:
+    case NODE_CMP_GE:
+    case NODE_AND:
+    case NODE_OR:
+    case NODE_ITE:
+    children: {
+      unsigned count = ast_arity(node);
+      if (!count)
+        break;
+      while (--count)
+        if (!WORK_PUSH(pending, spec->arena,
+                       (Edge){ast_child(node, count), env}))
+          return false;
+      node = ast_child(node, 0);
+      continue;
+    }
+    default:
+      return false;
+    }
+  finished:
+    if (!pending.count)
+      return true;
+    Edge edge = WORK_POP(pending);
+    node = edge.node;
+    env = edge.env;
+  descend:;
   }
 }
 
@@ -305,7 +240,7 @@ bool value_origin_dependencies(
     return false;
   bool complete = true;
   for (size_t i = 0; i < count && !arena_failed(arena); i++)
-    complete &= width_dependencies(nodes[i], &source, nullptr, used, 0);
+    complete &= width_dependencies(nodes[i], &source, nullptr, used);
   if (arena_failed(arena))
     return false;
   for (uint16_t i = 0; i < source.param_count; i++) {
@@ -398,12 +333,16 @@ static void emit_signal(JsonBuilder *builder, yyjson_mut_val *signals,
           signal->origin_is_bus
               ? (unsigned)(signal->origin_bus_hi - signal->origin_bus_lo + 1u)
               : 1u);
-  const char *width_kind =
-      !signal->origin_is_bus          ? "scalar"
-      : signal->origin_is_enum        ? "enum-encoding"
-      : signal->origin_is_encoded_bit ? "proved-logarithmic-encoding"
-      : contains_definition_call(signal->origin_width_expr) ? "derived-width"
-                                                            : "range";
+  bool derived = signal->origin_is_bus && !signal->origin_is_enum &&
+                 !signal->origin_is_encoded_bit &&
+                 ast_preorder(source->arena, signal->origin_width_expr,
+                              check_definition_call, nullptr) == WALK_STOPPED;
+  const char *width_kind = !signal->origin_is_bus   ? "scalar"
+                           : signal->origin_is_enum ? "enum-encoding"
+                           : signal->origin_is_encoded_bit
+                               ? "proved-logarithmic-encoding"
+                           : derived ? "derived-width"
+                                     : "range";
   JB_STR(builder, row, "width_kind", width_kind);
   char *expression =
       signal->origin_width_expr
@@ -425,8 +364,8 @@ static void emit_signal(JsonBuilder *builder, yyjson_mut_val *signals,
     return;
   }
   bool complete =
-      width_dependencies(signal->bus_lo_expr, source, nullptr, used, 0) &&
-      width_dependencies(signal->origin_width_expr, source, nullptr, used, 0);
+      width_dependencies(signal->bus_lo_expr, source, nullptr, used) &&
+      width_dependencies(signal->origin_width_expr, source, nullptr, used);
   yyjson_mut_val *parameter_ids = jb_arr(builder);
   for (uint16_t i = 0; i < source->param_count; i++)
     if (used[i])
@@ -438,8 +377,8 @@ static void emit_signal(JsonBuilder *builder, yyjson_mut_val *signals,
       !signal->origin_is_bus ? "scalar"
       : signal->origin_is_enum || signal->origin_is_encoded_bit
           ? "representation-bit"
-      : contains_definition_call(signal->origin_width_expr) ? "undetermined"
-                                                            : "element";
+      : derived ? "undetermined"
+                : "element";
   JB_STR(builder, row, "index_role", index_role);
 }
 
@@ -454,23 +393,8 @@ typedef struct {
   bool unresolved;
 } ConjunctWriter;
 
-static void emit_conjunct(ConjunctWriter *writer, const Node *node,
-                          bool under_globally) {
-  if (writer->failed || !arena_check_budget(writer->spec->arena, 0)) {
-    writer->failed = true;
-    return;
-  }
-  if (writer->builder->failed)
-    return;
-  if (node->kind == NODE_AND) {
-    emit_conjunct(writer, node->lhs, under_globally);
-    emit_conjunct(writer, node->rhs, under_globally);
-    return;
-  }
-  if (!under_globally && node->kind == NODE_G && node->arg->kind == NODE_AND) {
-    emit_conjunct(writer, node->arg, true);
-    return;
-  }
+static void emit_conjunct_row(ConjunctWriter *writer, const Node *node,
+                              bool under_globally) {
   Node wrapper = {.kind = NODE_G, .arg = (Node *)node};
   const Node *formula = under_globally ? &wrapper : node;
   char *text = formula_text(writer->spec->arena, formula);
@@ -509,12 +433,14 @@ static void emit_conjunct(ConjunctWriter *writer, const Node *node,
     writer->failed = true;
     return;
   }
-  bool unresolved = false;
-  mark_aps(writer->spec->arena, formula, writer->spec->inputs,
-           writer->spec->input_count, writer->spec->outputs,
-           writer->spec->output_count, used, &unresolved);
-  if (unresolved)
-    writer->unresolved = true;
+  SignalRefs refs = {.spec = writer->spec, .used = used};
+  if (ast_preorder(writer->spec->arena, formula, mark_atom, &refs) !=
+      WALK_COMPLETE) {
+    writer->failed = true;
+    free(used);
+    return;
+  }
+  writer->unresolved |= refs.unresolved;
   yyjson_mut_val *signals = jb_arr(builder);
   for (uint32_t i = 0; i < count; i++) {
     if (!arena_check_budget(writer->spec->arena, 0)) {
@@ -531,7 +457,43 @@ static void emit_conjunct(ConjunctWriter *writer, const Node *node,
   }
   free(used);
   jb_put(builder, row, "signals", signals);
-  JB_BOOL(builder, row, "unresolved_signal_reference", unresolved);
+  JB_BOOL(builder, row, "unresolved_signal_reference", refs.unresolved);
+}
+
+static void emit_conjunct(ConjunctWriter *writer, const Node *node,
+                          bool under_globally) {
+  typedef struct {
+    const Node *node;
+    bool under_globally;
+  } Frame;
+  WORK_STACK(Frame, pending);
+  Arena *arena = writer->spec->arena;
+  while (!writer->failed && !writer->builder->failed) {
+    if (!arena_check_budget(arena, 0)) {
+      writer->failed = true;
+      return;
+    }
+    if (node->kind == NODE_AND) {
+      if (!WORK_PUSH(pending, arena, (Frame){node->rhs, under_globally})) {
+        writer->failed = true;
+        return;
+      }
+      node = node->lhs;
+      continue;
+    }
+    if (!under_globally && node->kind == NODE_G &&
+        node->arg->kind == NODE_AND) {
+      under_globally = true;
+      node = node->arg;
+      continue;
+    }
+    emit_conjunct_row(writer, node, under_globally);
+    if (!pending.count)
+      return;
+    Frame f = WORK_POP(pending);
+    node = f.node;
+    under_globally = f.under_globally;
+  }
 }
 
 static void *provenance_malloc(void *raw, size_t size) {

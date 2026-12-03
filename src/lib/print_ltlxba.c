@@ -1,6 +1,8 @@
 #include "print_ltlxba.h"
 
 #include "section_pattern.h"
+#include "node_pool.h"
+#include "work_stack.h"
 
 #include <assert.h>
 #include <ctype.h>
@@ -188,94 +190,70 @@ static const LtlSyntax *syntax_for(LtlFormat fmt) {
 // Emitter
 // ---------------------------------------------------------------------------
 
-static void emit(Printer *out, const Node *n, const Node *parent, bool right,
-                 bool full, bool finite, const LtlSyntax *s);
-
-static void emit_unary(Printer *out, const char *op, const Node *n, bool full,
-                       bool finite, const LtlSyntax *s) {
-  put_text(out, op);
-  emit(out, n->arg, n, true, full, finite, s);
-}
-
-static void emit_binary(Printer *out, const Node *n, const char *op, bool full,
-                        bool finite, const LtlSyntax *s) {
-  emit(out, n->lhs, n, false, full, finite, s);
-  put_text(out, op);
-  emit(out, n->rhs, n, true, full, finite, s);
-}
-
-// `finite` selects finite-word (LTLf) rendering: the strong next X[!] is kept
-// distinct from the weak next X (they coincide on infinite words, so for
-// infinite semantics both print as X).
-static void emit(Printer *out, const Node *n, const Node *parent, bool right,
-                 bool full, bool finite, const LtlSyntax *s) {
-  assert(n);
-
-  bool paren = needs_parens(n->kind, parent, right, full);
-  if (paren)
-    put_char('(', out);
-
-  switch (n->kind) {
-  case NODE_TRUE:
-    put_text(out, s->t_true);
-    break;
-  case NODE_FALSE:
-    put_text(out, s->t_false);
-    break;
-  case NODE_AP:
-    s->emit_atom(out, n->name);
-    break;
-
-  case NODE_NOT:
-    emit_unary(out, s->op_not, n, full, finite, s);
-    break;
-  case NODE_X:
-    emit_unary(out, s->op_x, n, full, finite, s);
-    break;
-  // Strong next: X[!] under finite-word semantics, plain X otherwise (the two
-  // agree on infinite words).
-  case NODE_X_STRONG:
-    emit_unary(out, finite ? s->op_xstrong_fin : s->op_xstrong_inf, n, full,
-               finite, s);
-    break;
-  case NODE_F:
-    emit_unary(out, s->op_f, n, full, finite, s);
-    break;
-  case NODE_G:
-    emit_unary(out, s->op_g, n, full, finite, s);
-    break;
-
-  case NODE_AND:
-    emit_binary(out, n, s->op_and, full, finite, s);
-    break;
-  case NODE_OR:
-    emit_binary(out, n, s->op_or, full, finite, s);
-    break;
-  case NODE_IMPL:
-    emit_binary(out, n, s->op_impl, full, finite, s);
-    break;
-  case NODE_EQUIV:
-    emit_binary(out, n, s->op_equiv, full, finite, s);
-    break;
-  case NODE_U:
-    emit_binary(out, n, s->op_u, full, finite, s);
-    break;
-  case NODE_R:
-    emit_binary(out, n, s->op_r, full, finite, s);
-    break;
-  case NODE_W:
-    emit_binary(out, n, s->op_w, full, finite, s);
-    break;
-  case NODE_M:
-    emit_binary(out, n, s->op_m, full, finite, s);
-    break;
-
-  default:
-    assert(false && "print_ltlxba: unexpected node kind");
+static void emit(Printer *out, const Node *n, bool full, bool finite,
+                 const LtlSyntax *s) {
+  const char *ops[] = {
+      [NODE_NOT] = s->op_not,
+      [NODE_AND] = s->op_and,
+      [NODE_OR] = s->op_or,
+      [NODE_IMPL] = s->op_impl,
+      [NODE_EQUIV] = s->op_equiv,
+      [NODE_X] = s->op_x,
+      [NODE_X_STRONG] = finite ? s->op_xstrong_fin : s->op_xstrong_inf,
+      [NODE_F] = s->op_f,
+      [NODE_G] = s->op_g,
+      [NODE_U] = s->op_u,
+      [NODE_R] = s->op_r,
+      [NODE_W] = s->op_w,
+      [NODE_M] = s->op_m,
+  };
+  typedef struct {
+    const Node *node;
+    bool paren, pending_rhs;
+  } Frame;
+  WORK_STACK(Frame, parents);
+  const Node *parent = nullptr;
+  bool right = false;
+  while (!out->failed) {
+    unsigned arity = formula_arity(n->kind);
+    if (arity) {
+      bool paren = needs_parens(n->kind, parent, right, full);
+      if (paren)
+        put_char('(', out);
+      if (arity == 1)
+        put_text(out, ops[n->kind]);
+      if (!WORK_PUSH(parents, nullptr, (Frame){n, paren, arity == 2})) {
+        out->failed = true;
+        break;
+      }
+      parent = n;
+      right = arity == 1;
+      n = n->arg;
+      continue;
+    }
+    if (n->kind == NODE_AP)
+      s->emit_atom(out, n->name);
+    else {
+      assert(n->kind == NODE_TRUE || n->kind == NODE_FALSE);
+      put_text(out, n->kind == NODE_TRUE ? s->t_true : s->t_false);
+    }
+    while (parents.count) {
+      Frame *f = &WORK_TOP(parents);
+      if (f->pending_rhs) {
+        f->pending_rhs = false;
+        parent = f->node;
+        put_text(out, ops[parent->kind]);
+        right = true;
+        n = parent->rhs;
+        break;
+      }
+      if (f->paren)
+        put_char(')', out);
+      --parents.count;
+    }
+    if (!parents.count)
+      break;
   }
-
-  if (paren)
-    put_char(')', out);
 }
 
 // ---------------------------------------------------------------------------
@@ -288,7 +266,7 @@ bool print_ltl(FILE *out, const Node *root, LtlFormat fmt, bool full_parens,
   LtlSyntax s = *syntax_for(fmt);
   if (lower_atoms)
     s.emit_atom = atom_lower;
-  emit(&p, root, nullptr, false, full_parens, finite, &s);
+  emit(&p, root, full_parens, finite, &s);
   put_char('\n', &p);
   return !p.failed && !ferror(p.file);
 }
@@ -350,7 +328,7 @@ bool print_quoted_ltl(FILE *out, const Node *root, bool finite,
   Printer p = {.file = out};
   LtlSyntax s = SYNTAX_LTL;
   s.emit_atom = lower_atoms ? atom_quoted_lower : atom_quoted;
-  emit(&p, root, nullptr, false, true, finite, &s);
+  emit(&p, root, true, finite, &s);
   put_char('\n', &p);
   return !p.failed && !ferror(p.file);
 }

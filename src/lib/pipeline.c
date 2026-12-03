@@ -94,8 +94,11 @@ static TlsfPipeline *pipeline_load_impl(FILE *fp,
     goto fail;
   }
   if (!spec_validate_semantics(p->spec, tool)) {
-    pipeline_status(opts, TLSF_PIPELINE_DECLINED, "semantics",
-                    "unsupported semantics");
+    if (arena_failed(p->spec->arena))
+      pipeline_status(opts, TLSF_PIPELINE_LIMIT, "semantics", "out of memory");
+    else
+      pipeline_status(opts, TLSF_PIPELINE_DECLINED, "semantics",
+                      "unsupported semantics");
     goto fail;
   }
 

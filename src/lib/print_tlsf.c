@@ -1,6 +1,7 @@
 #include "tlsf/print_tlsf.h"
 #include "spec_internal.h"
 #include "arena_budget.h"
+#include "work_stack.h"
 
 #include <assert.h>
 
@@ -8,22 +9,6 @@
 // Internal: formula printer in TLSF syntax
 // (identical operators to ltlxba except TLSF uses ! not !, same symbols)
 // ---------------------------------------------------------------------------
-
-static void print_formula(FILE *out, const Node *n, Arena *budget);
-static void print_cases(FILE *out, const Node *n, Arena *budget);
-
-// A big operator's body extends rightwards: close it before printing more of
-// the surrounding expression. Delimited or final operands need no extra pair.
-static void print_nonfinal(FILE *out, const Node *n, Arena *budget) {
-  bool paren = n->kind == NODE_FORALL || n->kind == NODE_EXISTS ||
-               n->kind == NODE_SUM || n->kind == NODE_PRODUCT ||
-               n->kind == NODE_SET_BIG_UNION || n->kind == NODE_SET_BIG_INTER;
-  if (paren)
-    fprintf(out, "(");
-  print_formula(out, n, budget);
-  if (paren)
-    fprintf(out, ")");
-}
 
 // True when `n` prints inside its own parentheses or braces, or as a keyword.
 static bool prints_enclosed(const Node *n) {
@@ -63,328 +48,238 @@ static bool prints_enclosed(const Node *n) {
   }
 }
 
-// One guard or value of a case chain. TLSF §4.6 has no case separator and the
-// parser takes the longest match (see README), so anything else is enclosed:
-// a trailing identifier would call the next guard (`x (g)`), a leading minus
-// would subtract (`0 -n < 0`), and a big operator would absorb it.
-static void print_case_part(FILE *out, const Node *n, Arena *budget) {
-  bool paren = !prints_enclosed(n);
-  if (paren)
-    fprintf(out, "(");
-  print_formula(out, n, budget);
-  if (paren)
-    fprintf(out, ")");
+static bool big_operator(NodeKind kind) {
+  return kind >= NODE_FORALL && kind <= NODE_SET_BIG_INTER;
 }
 
-// Print a definition's case chain. The parser ends every chain in a `false`
-// default, which re-parsing restores, so it is not printed.
-static void print_cases(FILE *out, const Node *n, Arena *budget) {
-  for (bool first = true; n->kind == NODE_ITE; n = n->if_else, first = false) {
-    if (!first)
-      fprintf(out, "  ");
-    print_case_part(out, n->if_cond, budget);
-    fprintf(out, " : ");
-    print_case_part(out, n->if_then, budget);
-  }
-  if (n->kind != NODE_FALSE) {
-    fprintf(out, "  otherwise : ");
-    print_case_part(out, n, budget);
-  }
-}
-
-static void print_formula(FILE *out, const Node *n, Arena *budget) {
-  assert(n);
-  if (budget && (!arena_check_budget(budget, 0) || ferror(out)))
-    return;
-  switch (n->kind) {
-  case NODE_TRUE:
-    fprintf(out, "true");
-    return;
-  case NODE_FALSE:
-    fprintf(out, "false");
-    return;
-  case NODE_AP:
-    fprintf(out, "%s", n->name);
-    return;
-
-  case NODE_NOT:
-    fprintf(out, "!(");
-    print_formula(out, n->arg, budget);
-    fprintf(out, ")");
-    return;
-  case NODE_AND:
-    fprintf(out, "(");
-    print_nonfinal(out, n->lhs, budget);
-    fprintf(out, " && ");
-    print_formula(out, n->rhs, budget);
-    fprintf(out, ")");
-    return;
-  case NODE_OR:
-    fprintf(out, "(");
-    print_nonfinal(out, n->lhs, budget);
-    fprintf(out, " || ");
-    print_formula(out, n->rhs, budget);
-    fprintf(out, ")");
-    return;
-  case NODE_IMPL:
-    fprintf(out, "(");
-    print_nonfinal(out, n->lhs, budget);
-    fprintf(out, " -> ");
-    print_formula(out, n->rhs, budget);
-    fprintf(out, ")");
-    return;
-  case NODE_EQUIV:
-    fprintf(out, "(");
-    print_nonfinal(out, n->lhs, budget);
-    fprintf(out, " <-> ");
-    print_formula(out, n->rhs, budget);
-    fprintf(out, ")");
-    return;
-
-  case NODE_X:
-    fprintf(out, "X (");
-    print_formula(out, n->arg, budget);
-    fprintf(out, ")");
-    return;
-  case NODE_X_STRONG:
-    fprintf(out, "X[!] (");
-    print_formula(out, n->arg, budget);
-    fprintf(out, ")");
-    return;
-  case NODE_F:
-    fprintf(out, "F (");
-    print_formula(out, n->arg, budget);
-    fprintf(out, ")");
-    return;
-  case NODE_G:
-    fprintf(out, "G (");
-    print_formula(out, n->arg, budget);
-    fprintf(out, ")");
-    return;
-
-  case NODE_U:
-    fprintf(out, "(");
-    print_nonfinal(out, n->lhs, budget);
-    fprintf(out, " U ");
-    print_formula(out, n->rhs, budget);
-    fprintf(out, ")");
-    return;
-  case NODE_R:
-    fprintf(out, "(");
-    print_nonfinal(out, n->lhs, budget);
-    fprintf(out, " R ");
-    print_formula(out, n->rhs, budget);
-    fprintf(out, ")");
-    return;
-  case NODE_W:
-    fprintf(out, "(");
-    print_nonfinal(out, n->lhs, budget);
-    fprintf(out, " W ");
-    print_formula(out, n->rhs, budget);
-    fprintf(out, ")");
-    return;
-  case NODE_M:
-    fprintf(out, "!((!(");
-    print_formula(out, n->lhs, budget);
-    fprintf(out, ")) W (!(");
-    print_formula(out, n->rhs, budget);
-    fprintf(out, ")))");
-    return;
-
-  // -- High-level nodes (present when the GLOBAL section is preserved, i.e.
-  //    when re-emitting without full expansion) --
-  case NODE_INT:
-    fprintf(out, "%lld", (long long)n->ival);
-    return;
-  case NODE_INT_VAR:
-    fprintf(out, "%s", n->name);
-    return;
-  case NODE_INT_ADD:
-    fprintf(out, "(");
-    print_nonfinal(out, n->lhs, budget);
-    fprintf(out, " + ");
-    print_formula(out, n->rhs, budget);
-    fprintf(out, ")");
-    return;
-  case NODE_INT_SUB:
-    fprintf(out, "(");
-    print_nonfinal(out, n->lhs, budget);
-    fprintf(out, " - ");
-    print_formula(out, n->rhs, budget);
-    fprintf(out, ")");
-    return;
-  case NODE_INT_MUL:
-    fprintf(out, "(");
-    print_nonfinal(out, n->lhs, budget);
-    fprintf(out, " * ");
-    print_formula(out, n->rhs, budget);
-    fprintf(out, ")");
-    return;
-  case NODE_INT_DIV:
-    fprintf(out, "(");
-    print_nonfinal(out, n->lhs, budget);
-    fprintf(out, " / ");
-    print_formula(out, n->rhs, budget);
-    fprintf(out, ")");
-    return;
-  case NODE_INT_MOD:
-    fprintf(out, "(");
-    print_nonfinal(out, n->lhs, budget);
-    fprintf(out, " %% ");
-    print_formula(out, n->rhs, budget);
-    fprintf(out, ")");
-    return;
-  case NODE_INT_NEG:
-    fprintf(out, "(- ");
-    print_formula(out, n->arg, budget);
-    fprintf(out, ")");
-    return;
-
-  case NODE_SIZEOF:
-    fprintf(out, "SIZEOF %s", n->sizeof_name);
-    return;
-
-  case NODE_SET_SIZE:
-  case NODE_SET_MIN:
-  case NODE_SET_MAX:
-    fprintf(out, "%s (",
-            n->kind == NODE_SET_SIZE  ? "SIZE"
-            : n->kind == NODE_SET_MIN ? "MIN"
-                                      : "MAX");
-    print_formula(out, n->arg, budget);
-    fprintf(out, ")");
-    return;
-
-  case NODE_SET:
-  case NODE_SET_ENUM:
-    fprintf(out, "{");
-    for (uint16_t i = 0; i < n->set_size; i++) {
-      if (i > 0)
-        fprintf(out, i == 2 && n->kind == NODE_SET_ENUM ? " .. " : ", ");
-      print_formula(out, n->set_elems[i], budget);
+// A case chain has no separator in TLSF. Group an exposed guard or value
+// so an adjacent identifier, minus or reduction cannot extend it.
+static bool print_tree(FILE *out, const Node *root, Arena *arena, bool cases) {
+  typedef struct {
+    const Node *node;
+    unsigned step;
+    bool wrap, cases;
+  } Frame;
+  WORK_STACK(Frame, parents);
+  Frame next = {.node = root, .cases = cases};
+  bool ok = true;
+  static const char *const infix[NODE_KIND_COUNT] = {
+      [NODE_AND] = " && ",        [NODE_OR] = " || ",
+      [NODE_IMPL] = " -> ",       [NODE_EQUIV] = " <-> ",
+      [NODE_U] = " U ",           [NODE_R] = " R ",
+      [NODE_W] = " W ",           [NODE_INT_ADD] = " + ",
+      [NODE_INT_SUB] = " - ",     [NODE_INT_MUL] = " * ",
+      [NODE_INT_DIV] = " / ",     [NODE_INT_MOD] = " % ",
+      [NODE_CMP_EQ] = " == ",     [NODE_CMP_NE] = " != ",
+      [NODE_CMP_LT] = " < ",      [NODE_CMP_LE] = " <= ",
+      [NODE_CMP_GT] = " > ",      [NODE_CMP_GE] = " >= ",
+      [NODE_SET_UNION] = " (+) ", [NODE_SET_INTER] = " (*) ",
+      [NODE_SET_DIFF] = " (-) ",  [NODE_IN] = " IN ",
+      [NODE_MATCH] = " ~ ",
+  };
+  static const char *const prefix[NODE_KIND_COUNT] = {
+      [NODE_NOT] = "!(",          [NODE_X] = "X (",
+      [NODE_X_STRONG] = "X[!] (", [NODE_F] = "F (",
+      [NODE_G] = "G (",           [NODE_INT_NEG] = "(- ",
+      [NODE_SET_SIZE] = "SIZE (", [NODE_SET_MIN] = "MIN (",
+      [NODE_SET_MAX] = "MAX (",
+  };
+  for (;;) {
+    if (!WORK_PUSH(parents, arena, next)) {
+      ok = false;
+      break;
     }
-    fprintf(out, "}");
-    return;
-
-  case NODE_SET_UNION:
-  case NODE_SET_INTER:
-  case NODE_SET_DIFF:
-    fprintf(out, "(");
-    print_nonfinal(out, n->lhs, budget);
-    fprintf(out, " %s ",
-            n->kind == NODE_SET_UNION   ? "(+)"
-            : n->kind == NODE_SET_INTER ? "(*)"
-                                        : "(-)");
-    print_formula(out, n->rhs, budget);
-    fprintf(out, ")");
-    return;
-
-  case NODE_BUS_INDEX:
-    fprintf(out, "%s[", n->bus_name);
-    print_formula(out, n->bus_index, budget);
-    fprintf(out, "]");
-    return;
-
-  case NODE_FORALL:
-  case NODE_EXISTS:
-  case NODE_SUM:
-  case NODE_PRODUCT:
-  case NODE_SET_BIG_UNION:
-  case NODE_SET_BIG_INTER: {
-    const char *op = n->kind == NODE_FORALL          ? "&&"
-                     : n->kind == NODE_EXISTS        ? "||"
-                     : n->kind == NODE_SUM           ? "+"
-                     : n->kind == NODE_PRODUCT       ? "*"
-                     : n->kind == NODE_SET_BIG_UNION ? "(+)"
-                                                     : "(*)";
-    fprintf(out, "%s[", op);
-    if (n->qset) {
-      fprintf(out, "%s IN ", n->qvar);
-      print_formula(out, n->qset, budget);
-    } else {
-      print_nonfinal(out, n->qlo, budget);
-      fprintf(out, " %s %s %s ", n->qlo_strict ? "<" : "<=", n->qvar,
-              n->qhi_strict ? "<" : "<=");
-      print_formula(out, n->qhi, budget);
+  resume:
+    if (arena && arena->cancelled &&
+        (!arena_check_budget(arena, 0) || ferror(out))) {
+      ok = false;
+      break;
     }
-    fprintf(out, "] ");
-    print_formula(out, n->qbody, budget);
-    return;
-  }
-
-  case NODE_DEF_CALL:
-    fprintf(out, "%s(", n->callee);
-    for (uint16_t i = 0; i < n->call_argc; i++) {
-      if (i > 0)
-        fprintf(out, ", ");
-      print_formula(out, n->call_args[i], budget);
+    Frame *f = &WORK_TOP(parents);
+    const Node *n = f->node;
+    if ((unsigned)n->kind >= NODE_KIND_COUNT) {
+      assert(false && "unexpected TLSF syntax");
+      ok = false;
+      break;
     }
-    fprintf(out, ")");
-    return;
-
-  case NODE_CMP_EQ:
-  case NODE_CMP_NE:
-  case NODE_CMP_LT:
-  case NODE_CMP_LE:
-  case NODE_CMP_GT:
-  case NODE_CMP_GE: {
-    static const char *ops[] = {"==", "!=", "<", "<=", ">", ">="};
-    fprintf(out, "(");
-    print_nonfinal(out, n->lhs, budget);
-    fprintf(out, " %s ", ops[n->kind - NODE_CMP_EQ]);
-    print_formula(out, n->rhs, budget);
-    fprintf(out, ")");
-    return;
+    unsigned step = f->step++;
+    if (!step && f->wrap)
+      fputc('(', out);
+#define CHILD(expr, wrap_)                                                     \
+  do {                                                                         \
+    next = (Frame){.node = (expr), .wrap = (wrap_)};                           \
+    goto descend;                                                              \
+  } while (0)
+    if (f->cases) {
+      if (n->kind == NODE_ITE) {
+        if (!step)
+          CHILD(n->if_cond, !prints_enclosed(n->if_cond));
+        if (step == 1) {
+          fputs(" : ", out);
+          CHILD(n->if_then, !prints_enclosed(n->if_then));
+        }
+        f->node = n->if_else;
+        if (f->node->kind == NODE_ITE) {
+          fputs("  ", out);
+          f->step = 0;
+          goto resume;
+        }
+        if (f->node->kind != NODE_FALSE) {
+          fputs("  otherwise : ", out);
+          CHILD(f->node, !prints_enclosed(f->node));
+        }
+      }
+    } else if (infix[n->kind]) {
+      if (!step) {
+        fputc('(', out);
+        CHILD(n->lhs, big_operator(n->lhs->kind));
+      }
+      if (step == 1) {
+        fputs(infix[n->kind], out);
+        CHILD(n->rhs, false);
+      }
+      fputc(')', out);
+    } else if (prefix[n->kind]) {
+      if (!step) {
+        fputs(prefix[n->kind], out);
+        CHILD(n->arg, false);
+      }
+      fputc(')', out);
+    } else
+      switch (n->kind) {
+      case NODE_TRUE:
+        fputs("true", out);
+        break;
+      case NODE_FALSE:
+        fputs("false", out);
+        break;
+      case NODE_AP:
+      case NODE_INT_VAR:
+        fputs(n->name, out);
+        break;
+      case NODE_INT:
+        fprintf(out, "%lld", (long long)n->ival);
+        break;
+      case NODE_SIZEOF:
+        fprintf(out, "SIZEOF %s", n->sizeof_name);
+        break;
+      case NODE_BUS_INDEX:
+        if (!step) {
+          fprintf(out, "%s[", n->bus_name);
+          CHILD(n->bus_index, false);
+        }
+        fputc(']', out);
+        break;
+      case NODE_M:
+        if (!step) {
+          fputs("!((!(", out);
+          CHILD(n->lhs, false);
+        }
+        if (step == 1) {
+          fputs(")) W (!(", out);
+          CHILD(n->rhs, false);
+        }
+        fputs(")))", out);
+        break;
+      case NODE_SET:
+      case NODE_SET_ENUM:
+      case NODE_DEF_CALL: {
+        bool call = n->kind == NODE_DEF_CALL;
+        if (!step) {
+          if (call)
+            fprintf(out, "%s(", n->callee);
+          else
+            fputc('{', out);
+        }
+        if (step < (call ? n->call_argc : n->set_size)) {
+          if (step)
+            fputs(step == 2 && n->kind == NODE_SET_ENUM ? " .. " : ", ", out);
+          CHILD(call ? n->call_args[step] : n->set_elems[step], false);
+        }
+        fputc(call ? ')' : '}', out);
+        break;
+      }
+      case NODE_FORALL:
+      case NODE_EXISTS:
+      case NODE_SUM:
+      case NODE_PRODUCT:
+      case NODE_SET_BIG_UNION:
+      case NODE_SET_BIG_INTER: {
+        static const char *const ops[] = {"&&", "||", "+", "*", "(+)", "(*)"};
+        if (!step) {
+          fprintf(out, "%s[", ops[n->kind - NODE_FORALL]);
+          if (n->qset) {
+            fprintf(out, "%s IN ", n->qvar);
+            ++f->step;
+            CHILD(n->qset, false);
+          }
+          CHILD(n->qlo, big_operator(n->qlo->kind));
+        }
+        if (step == 1) {
+          fprintf(out, " %s %s %s ", n->qlo_strict ? "<" : "<=", n->qvar,
+                  n->qhi_strict ? "<" : "<=");
+          CHILD(n->qhi, false);
+        }
+        if (step == 2) {
+          fputs("] ", out);
+          CHILD(n->qbody, false);
+        }
+        break;
+      }
+      case NODE_ITE:
+        if (!step) {
+          fputc('(', out);
+          next = (Frame){.node = n, .cases = true};
+          goto descend;
+        }
+        fputc(')', out);
+        break;
+      case NODE_NEXT_N:
+      case NODE_G_RANGE:
+      case NODE_F_RANGE:
+        if (!step) {
+          fprintf(out, "%c[%s",
+                  n->kind == NODE_NEXT_N    ? 'X'
+                  : n->kind == NODE_G_RANGE ? 'G'
+                                            : 'F',
+                  n->bounded.strong ? "!" : "");
+          if (n->kind == NODE_NEXT_N) {
+            ++f->step;
+            CHILD(n->lhs, false);
+          }
+          CHILD(n->qlo, false);
+        }
+        if (step == 1) {
+          fputc(':', out);
+          CHILD(n->qhi, false);
+        }
+        if (step == 2) {
+          fputs("] (", out);
+          CHILD(n->kind == NODE_NEXT_N ? n->rhs : n->qbody, false);
+        }
+        fputc(')', out);
+        break;
+      default:
+        assert(false && "unexpected TLSF syntax");
+        break;
+      }
+    if (f->wrap)
+      fputc(')', out);
+    if (!--parents.count)
+      break;
+    goto resume;
+  descend:;
   }
-
-  case NODE_IN:
-  case NODE_MATCH:
-    fprintf(out, "(");
-    print_nonfinal(out, n->lhs, budget);
-    fprintf(out, " %s ", n->kind == NODE_IN ? "IN" : "~");
-    print_formula(out, n->rhs, budget);
-    fprintf(out, ")");
-    return;
-
-  case NODE_ITE:
-    // Only a definition body may hold several cases; elsewhere this is one
-    // guarded expression, which parentheses keep from extending.
-    fprintf(out, "(");
-    print_cases(out, n, budget);
-    fprintf(out, ")");
-    return;
-
-  case NODE_NEXT_N:
-    fprintf(out, n->bounded.strong ? "X[!" : "X[");
-    print_formula(out, n->lhs, budget);
-    fprintf(out, "] (");
-    print_formula(out, n->rhs, budget);
-    fprintf(out, ")");
-    return;
-
-  case NODE_G_RANGE:
-  case NODE_F_RANGE:
-    fprintf(out, n->bounded.strong ? "%c[!" : "%c[",
-            n->kind == NODE_G_RANGE ? 'G' : 'F');
-    print_formula(out, n->qlo, budget);
-    fprintf(out, ":");
-    print_formula(out, n->qhi, budget);
-    fprintf(out, "] (");
-    print_formula(out, n->qbody, budget);
-    fprintf(out, ")");
-    return;
-
-  default:
-    assert(false && "print_tlsf: unexpected node kind");
-  }
+#undef CHILD
+  return ok && !ferror(out);
 }
 
-void print_tlsf_formula(FILE *out, const Node *formula) {
-  print_formula(out, formula, nullptr);
+bool print_tlsf_formula(FILE *out, const Node *formula) {
+  return print_tree(out, formula, nullptr, false);
 }
 
-void print_tlsf_formula_checked(FILE *out, const Node *formula, Arena *arena) {
-  print_formula(out, formula, arena);
+bool print_tlsf_formula_checked(FILE *out, const Node *formula, Arena *arena) {
+  return print_tree(out, formula, arena, false);
 }
 
 // True when `sd` is re-emitted as `TYPE name;`: its enum type is still
@@ -398,7 +293,7 @@ static bool prints_enum_type(const TlsfSpec *spec, const SignalDecl *sd,
 // Print one INPUTS/OUTPUTS subsection.  A bus prints its declared range; when
 // the bounds are parametric expressions (non-expanded re-emission) those are
 // printed faithfully, otherwise the resolved integer bounds are used.
-static void print_signal_list(FILE *out, const char *subsection,
+static bool print_signal_list(FILE *out, const char *subsection,
                               const TlsfSpec *spec, const SignalDecl *sigs,
                               uint32_t count, bool include_global) {
   fprintf(out, "  %s {\n", subsection);
@@ -413,18 +308,20 @@ static void print_signal_list(FILE *out, const char *subsection,
       continue;
     }
     fprintf(out, "    %s[", sd->name);
-    if (sd->bus_lo_expr)
-      print_formula(out, sd->bus_lo_expr, nullptr);
-    else
+    if (sd->bus_lo_expr) {
+      if (!print_tree(out, sd->bus_lo_expr, spec->arena, false))
+        return false;
+    } else
       fprintf(out, "%u", sd->bus_lo);
     fprintf(out, "..");
-    if (sd->bus_hi_expr)
-      print_formula(out, sd->bus_hi_expr, nullptr);
-    else
+    if (sd->bus_hi_expr) {
+      if (!print_tree(out, sd->bus_hi_expr, spec->arena, false))
+        return false;
+    } else
       fprintf(out, "%u", sd->bus_hi);
     fprintf(out, "];\n");
   }
-  fprintf(out, "  }\n\n");
+  return fprintf(out, "  }\n\n") >= 0;
 }
 
 // The validity formula of a signal printed as `TYPE name;`: re-parsing the
@@ -443,23 +340,24 @@ static bool is_implicit_formula(const TlsfSpec *spec, const Node *formula,
   return false;
 }
 
-static void print_formula_list(FILE *out, const TlsfSpec *spec,
+static bool print_formula_list(FILE *out, const TlsfSpec *spec,
                                const FormulaList *list, const char *subsection,
                                bool include_global) {
   uint32_t shown = 0;
   for (uint32_t i = 0; i < list->count; i++)
     shown += !is_implicit_formula(spec, list->formulas[i], include_global);
   if (shown == 0)
-    return;
+    return true;
   fprintf(out, "    %s {\n", subsection);
   for (uint32_t i = 0; i < list->count; i++) {
     if (is_implicit_formula(spec, list->formulas[i], include_global))
       continue;
     fprintf(out, "      ");
-    print_formula(out, list->formulas[i], nullptr);
+    if (!print_tree(out, list->formulas[i], spec->arena, false))
+      return false;
     fprintf(out, ";\n");
   }
-  fprintf(out, "    }\n\n");
+  return fprintf(out, "    }\n\n") >= 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -475,10 +373,10 @@ static void print_formula_list(FILE *out, const TlsfSpec *spec,
 // non-expanded spec (e.g. for plain parameter substitution).
 // ---------------------------------------------------------------------------
 
-static void print_global(FILE *out, const TlsfSpec *spec) {
+static bool print_global(FILE *out, const TlsfSpec *spec) {
   if (spec->param_count == 0 && spec->def_count == 0 &&
       spec->enum_type_count == 0)
-    return;
+    return true;
 
   fprintf(out, "GLOBAL {\n\n");
 
@@ -520,19 +418,17 @@ static void print_global(FILE *out, const TlsfSpec *spec) {
         fprintf(out, ")");
       }
       fprintf(out, " = ");
-      if (d->body->kind == NODE_ITE)
-        print_cases(out, d->body, nullptr);
-      else
-        print_formula(out, d->body, nullptr);
+      if (!print_tree(out, d->body, spec->arena, d->body->kind == NODE_ITE))
+        return false;
       fprintf(out, ";\n");
     }
     fprintf(out, "  }\n\n");
   }
 
-  fprintf(out, "}\n\n");
+  return fprintf(out, "}\n\n") >= 0;
 }
 
-void print_tlsf(FILE *out, const TlsfSpec *spec, bool include_global) {
+bool print_tlsf(FILE *out, const TlsfSpec *spec, bool include_global) {
   // ---- INFO block ----
   fprintf(out, "INFO {\n");
 
@@ -558,24 +454,29 @@ void print_tlsf(FILE *out, const TlsfSpec *spec, bool include_global) {
   fprintf(out, "}\n\n");
 
   // ---- GLOBAL block (optional) ----
-  if (include_global)
-    print_global(out, spec);
+  if (include_global && !print_global(out, spec))
+    return false;
 
   // ---- MAIN block ----
   fprintf(out, "MAIN {\n\n");
 
-  print_signal_list(out, "INPUTS", spec, spec->inputs, spec->input_count,
-                    include_global);
-  print_signal_list(out, "OUTPUTS", spec, spec->outputs, spec->output_count,
-                    include_global);
+  if (!print_signal_list(out, "INPUTS", spec, spec->inputs, spec->input_count,
+                         include_global) ||
+      !print_signal_list(out, "OUTPUTS", spec, spec->outputs,
+                         spec->output_count, include_global))
+    return false;
 
-  // Formula subsections
-  print_formula_list(out, spec, &spec->initially, "INITIALLY", include_global);
-  print_formula_list(out, spec, &spec->preset, "PRESET", include_global);
-  print_formula_list(out, spec, &spec->require, "REQUIRE", include_global);
-  print_formula_list(out, spec, &spec->assert_, "ASSERT", include_global);
-  print_formula_list(out, spec, &spec->assume, "ASSUME", include_global);
-  print_formula_list(out, spec, &spec->guarantee, "GUARANTEE", include_global);
+  if (!print_formula_list(out, spec, &spec->initially, "INITIALLY",
+                          include_global) ||
+      !print_formula_list(out, spec, &spec->preset, "PRESET", include_global) ||
+      !print_formula_list(out, spec, &spec->require, "REQUIRE",
+                          include_global) ||
+      !print_formula_list(out, spec, &spec->assert_, "ASSERT",
+                          include_global) ||
+      !print_formula_list(out, spec, &spec->assume, "ASSUME", include_global) ||
+      !print_formula_list(out, spec, &spec->guarantee, "GUARANTEE",
+                          include_global))
+    return false;
 
-  fprintf(out, "}\n");
+  return fputs("}\n", out) >= 0 && !ferror(out);
 }

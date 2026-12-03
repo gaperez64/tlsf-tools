@@ -301,8 +301,7 @@ int main(int argc, char *argv[]) {
     }
   }
 
-  if (!trace)
-    print_tlsf(out, spec, /*include_global=*/false);
+  bool printed = trace || print_tlsf(out, spec, /*include_global=*/false);
 
   if (stats_mode == STATS_HUMAN) {
     if (pre.count)
@@ -317,9 +316,10 @@ int main(int argc, char *argv[]) {
 
   if (tracefp && tracefp != stderr)
     fclose(tracefp);
-  if (output_file)
-    fclose(out);
+  printed = printed && !arena_failed(spec->arena) && !ferror(out);
+  if ((output_file ? fclose(out) : fflush(out)) != 0)
+    printed = false;
   arena_free(sa);
   spec_free(spec);
-  return 0;
+  return printed ? 0 : 1;
 }

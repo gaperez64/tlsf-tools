@@ -1,4 +1,5 @@
 #include "arena_budget.h"
+#include "work_stack.h"
 
 #include <assert.h>
 #include <stdint.h>
@@ -44,6 +45,7 @@ Arena *arena_new(size_t slab_size) {
   Arena *a = malloc(sizeof(Arena));
   if (!a)
     return nullptr;
+  a->work_buffers = nullptr;
   a->default_slab = slab_size;
   a->failed = false;
   a->cancelled = nullptr;
@@ -139,9 +141,62 @@ void arena_take_slabs(Arena *parent, Arena *child) {
   child->head = nullptr;
 }
 
+typedef struct WorkBuffer {
+  _Alignas(max_align_t) struct WorkBuffer *next;
+  Arena *owner;
+  size_t bytes;
+} WorkBuffer;
+
+void work_release(WorkBuffer *spill) {
+  Arena *a = spill->owner;
+  if (a) {
+    spill->next = a->work_buffers;
+    a->work_buffers = spill;
+  } else
+    free(spill);
+}
+
+bool work_grow(WorkStack *s, Arena *a, size_t width) {
+  if (s->capacity > (SIZE_MAX - sizeof(WorkBuffer)) / width / 2 ||
+      (a && !arena_check_budget(a, 0)))
+    goto fail;
+  size_t bytes = 2 * s->capacity * width;
+  bool first_spill = !s->spill;
+  if (first_spill && a && a->work_buffers) {
+    s->spill = a->work_buffers;
+    a->work_buffers = s->spill->next;
+  }
+  if (!s->spill || s->spill->bytes < bytes) {
+    size_t size = sizeof(WorkBuffer) + bytes;
+    if (a && !arena_check_budget(a, size))
+      goto fail;
+    WorkBuffer *buf = realloc(s->spill, size);
+    if (!buf)
+      goto fail;
+    buf->owner = a;
+    buf->bytes = bytes;
+    s->spill = buf;
+  }
+  void *items = s->spill + 1;
+  if (first_spill)
+    memcpy(items, s->items, s->count * width);
+  s->items = items;
+  s->capacity = s->spill->bytes / width;
+  return true;
+fail:
+  if (a)
+    arena_mark_failed(a);
+  return false;
+}
+
 void arena_free(Arena *a) {
   if (!a)
     return;
+  while (a->work_buffers) {
+    WorkBuffer *buf = a->work_buffers;
+    a->work_buffers = buf->next;
+    free(buf);
+  }
   ArenaSlab *s = a->head;
   while (s) {
     ArenaSlab *next = s->next;

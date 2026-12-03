@@ -10,6 +10,7 @@ test('precedence_110', python3,
 printer_check = [files('check_printer.py'), exe['tlsf2ltl'], exe['tlsf2tlsf']]
 test('printer_roundtrip', python3, args: printer_check + [printer_pairs, meson.global_build_root()],
   timeout: 180)
+test('deep_chains', python3, args: [files('check_deep_chains.py'), exe['tlsf2ltl'], exe['tlsf2tlsf']])
 if get_option('printer_corpus') != ''
   test('printer_corpus', python3, suite: 'corpus', is_parallel: false,
     args: printer_check + ['--corpus', get_option('printer_corpus')], timeout: 7200)
