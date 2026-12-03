@@ -10,11 +10,12 @@
 /// original on sampled words with the independent direct-semantics evaluator.
 ///
 /// Operator replacement:
-///   RW_NO_WEAK_UNTIL : a W b => (a U b) || G a
-///   RW_NO_RELEASE    : a R b => b W (a && b)
+///   RW_NO_WEAK_UNTIL : eliminate W using available operators
+///   RW_NO_RELEASE    : eliminate R using available operators
 ///   RW_NO_STRONG_RELEASE : a M b => b U (a && b)
 ///   RW_NO_FINALLY    : F a   => true U a
-///   RW_NO_GLOBALLY   : G a   => false R a
+///   RW_NO_GLOBALLY   : G a   => false R a, a W false, or a trace-specific
+///   encoding
 /// Push inwards:
 ///   RW_PUSH_G_IN     : G(a && b) => G a && G b
 ///   RW_PUSH_F_IN     : F(a || b) => F a || F b
@@ -62,9 +63,14 @@ typedef enum RewriteFlags {
 } RewriteFlags;
 
 /// Apply the selected transformations to `root` and return the result.
-/// `flags` is a bitwise-or of RewriteFlags.  Returns nullptr on OOM.
+/// `flags` is a bitwise-or of RewriteFlags.  Returns nullptr on OOM or an
+/// operator that cannot be eliminated under the requested restrictions.
 /// If `flags == RW_NONE` the input is returned unchanged.
 [[nodiscard]] Node *apply_rewrites(Arena *a, Node *root, unsigned flags);
+
+/// As above, setting *forbidden to the surviving operator or nullptr.
+[[nodiscard]] Node *apply_rewrites_checked(Arena *a, Node *root, unsigned flags,
+                                           const char **forbidden);
 
 /// Equivalence-preserving decomposition: push G/X inward over `&&`
 /// (G(a&&b)=Ga&&Gb, X(a&&b)=Xa&&Xb) to a fixpoint, then split at the top-level

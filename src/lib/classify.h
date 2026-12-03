@@ -18,6 +18,7 @@
 #include "tlsf/spec.h"
 
 typedef enum FormulaClass {
+  FCLASS_UNKNOWN,  ///< unclassified, or classification failed (OOM)
   FCLASS_SAFETY,   ///< no F/U/M after NNF
   FCLASS_LIVENESS, ///< contains F, U, or M
 } FormulaClass;
@@ -47,6 +48,9 @@ typedef struct {
   uint32_t assume_count;
 } ClassifiedSpec;
 
+/// Collect formula lists for assembly. PRINT_ALL can leave the classes unknown.
+[[nodiscard]] ClassifiedSpec *spec_formula_lists(TlsfSpec *spec, bool classify);
+
 /// Classify all formulas in `spec`.
 /// NNF must have been applied to all formula lists before calling this.
 /// The ClassifiedSpec is allocated in `spec->arena`.
@@ -54,6 +58,6 @@ typedef struct {
 [[nodiscard]] ClassifiedSpec *classify_spec(TlsfSpec *spec);
 
 /// Classify a single NNF formula node.
-[[nodiscard]] FormulaClass classify_formula(const Node *n);
+[[nodiscard]] FormulaClass classify_formula(Arena *a, const Node *n);
 
 #endif // TLSF_CLASSIFY_H

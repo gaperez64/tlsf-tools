@@ -18,12 +18,15 @@
 /// are not modified (they remain reachable from the arena but unreferenced).
 /// Returns nullptr on OOM.
 
-#include "tlsf/arena.h"
-#include "tlsf/ast.h"
+#include "node_pool.h"
 
 /// Convert `n` to negation normal form.
 /// `polarity` is true for positive context, false for negative.
 /// Callers should pass polarity=true for a top-level formula.
 [[nodiscard]] Node *to_nnf(Arena *a, Node *n, bool polarity, bool finite);
+
+// Fold Boolean absorbers only when the caller requests simplification.
+Node *nnf_cached(NodePool *p, NodeMemo *memo, Node *n, bool positive,
+                 bool finite, bool fold);
 
 #endif // TLSF_NNF_H

@@ -9,7 +9,7 @@ Mealy	(!(x U y))	--nnf --no-release		((!y) W ((!x) && (!y)))
 Mealy	(!(x U y))	--nnf --no-release --no-weak-until		(((!y) U ((!x) && (!y))) || (G (!y)))
 Mealy	(!(x U y))	--nnf --no-release --no-globally		((!y) W ((!x) && (!y)))
 Mealy	(!(x U y))	--strong-simplify		(((!y) U ((!x) && (!y))) || (G (!y)))
-Mealy	(G x)	--nnf --no-release --no-globally		(x W (false && x))
+Mealy	(G x)	--nnf --no-release --no-globally		(x W false)
 Mealy	(!(x W y))	--nnf --no-release		((!x) M (!y))
 Mealy	(!(x W y))	--nnf --no-release --no-strong-release		((!y) U ((!x) && (!y)))
 Finite,Mealy	(!(x W y))	--nnf --no-release		((!y) U ((!x) && (!y)))
@@ -21,8 +21,33 @@ Finite,Mealy	((!y) U ((!y) && ((X false) || (!x))))	--nnf --no-release --no-glob
 Finite,Mealy	(!(x U false))	--weak-simplify		true
 Finite,Mealy	(!(x U true))	--weak-simplify		false
 Finite,Mealy	(!(false U y))	--weak-simplify		(!y)
-Finite,Mealy	(!(false U y))	--strong-simplify	(!y)	(((!y) U (!y)) || (G (!y)))
+Finite,Mealy	(!(false U y))	--strong-simplify	(!y)	(!y)
 Finite,Mealy	(!(x U x))	--strong-simplify	(!x)	(((!x) U (!x)) || (G (!x)))
 Finite,Mealy	(!(x U (x || y)))	--weak-simplify	(!(x || y))	(!(x U (x || y)))
 Finite,Mealy	(!(x U (y || (x || y))))	--weak-simplify	(!(x || y))	(!(x U (y || (x || y))))
 Finite,Mealy	(x U (x U t))	--strong-simplify --no-globally	(x U t)	(x U (x U t))
+Finite,Mealy	(!(x U y))	--nnf --no-release --no-globally		((!y) U ((!y) && ((X false) || (!x))))
+Finite,Mealy	(G x)	--nnf --no-release --no-globally		(x U ((X false) && x))
+Finite,Mealy	(!(x U y))	--strong-simplify --no-globally		((!y) U ((!y) && ((X false) || (!x))))
+Finite,Mealy	(G x)	--strong-simplify --no-globally		(x U ((X false) && x))
+Finite,Mealy	(!(x W y))	--strong-simplify --no-globally		((!y) U ((!x) && (!y)))
+Mealy	(!(x W y))	--nnf --no-release --no-weak-until --no-globally		((!x) M (!y))
+Mealy	x	--nnf --no-release --no-weak-until --no-globally		x
+Mealy	(G x)	--no-release --no-weak-until --no-globally		(!(F (!x)))
+Mealy	(x R y)	--no-release --no-weak-until --no-globally		(!((!x) U (!y)))
+Mealy	(x W y)	--no-release --no-weak-until --no-globally --no-finally		((x U y) || (!(true U (!x))))
+Finite,Mealy	(x W y)	--nnf --no-release --no-weak-until --no-globally		(x U (y || ((X false) && x)))
+Mealy	(false R x)	--weak-simplify --no-globally		(false R x)
+Mealy	(x W false)	--weak-simplify --no-globally		(x W false)
+Mealy	(true U x)	--weak-simplify --no-finally		(true U x)
+Mealy	(false && (G x))	--strong-simplify --no-globally		false
+Mealy	(!((!x) W false))	--nnf --weak-simplify --no-finally		(true U x)
+Mealy	(x W x)	--nnf --no-release --no-weak-until --no-globally		x
+Mealy	(x R x)	--nnf --no-release --no-weak-until --no-globally		x
+Mealy	(!(x U x))	--nnf --no-release --no-weak-until --no-globally		(!x)
+Mealy	((x || y) R (x || y))	--nnf --no-release --no-weak-until --no-globally		(x || y)
+Mealy	(x W x)	--strong-simplify --no-globally		x
+Mealy	(x R x)	--strong-simplify --no-globally		x
+Mealy	(!(x U x))	--strong-simplify --no-globally		(!x)
+Mealy	((x || y) R (x || y))	--strong-simplify --no-globally		(x || y)
+Mealy	((true U x) || (true U y))	--weak-simplify --no-finally --pull-finally-out		((true U x) || (true U y))

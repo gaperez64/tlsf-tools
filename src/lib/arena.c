@@ -128,6 +128,17 @@ bool arena_poll_budget(Arena *a, size_t bytes) {
 
 void arena_mark_failed(Arena *a) { a->failed = true; }
 
+void arena_take_slabs(Arena *parent, Arena *child) {
+  ArenaSlab *last = child->head;
+  if (!last->used)
+    return;
+  while (last->next)
+    last = last->next;
+  last->next = parent->head;
+  parent->head = child->head;
+  child->head = nullptr;
+}
+
 void arena_free(Arena *a) {
   if (!a)
     return;
