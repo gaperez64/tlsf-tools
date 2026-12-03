@@ -332,8 +332,7 @@ static Node *rw_pass(NodePool *p, NodeMemo *memo, Node *n, unsigned flags,
     if (!children)
       result = interned ? n : pool_intern_input(p, n, n);
     else if (!(result = (Node *)node_memo_get(memo, (uintptr_t)n))) {
-      if (weak &&
-          has_boolean_absorber(p->arena, n, parent, flags & RW_FINITE)) {
+      if (weak && has_boolean_absorber(p, n, parent, flags & RW_FINITE)) {
         Node *literal =
             boolean_absorber(n->kind, n->rhs->kind) ? n->rhs : n->lhs;
         result =

@@ -82,26 +82,28 @@ static inline Node *ast_child(const Node *n, unsigned i) {
 
 typedef enum { WALK_CHILDREN, WALK_SKIP, WALK_STOP } WalkAction;
 
-static inline bool ast_preorder(Arena *arena, const Node *n,
-                                WalkAction (*visit)(const Node *, void *),
-                                void *ctx) {
+typedef enum { WALK_COMPLETE, WALK_STOPPED, WALK_FAILED } WalkResult;
+
+static inline WalkResult ast_preorder(Arena *arena, const Node *n,
+                                      WalkAction (*visit)(const Node *, void *),
+                                      void *ctx) {
   WORK_STACK(const Node *, pending);
   for (;;) {
     if (n) {
       WalkAction action = visit(n, ctx);
       if (action == WALK_STOP)
-        return false;
+        return arena_failed(arena) ? WALK_FAILED : WALK_STOPPED;
       unsigned count = action == WALK_SKIP ? 0 : ast_arity(n);
       if (count) {
         while (--count)
           if (!WORK_PUSH(pending, arena, ast_child(n, count)))
-            return false;
+            return WALK_FAILED;
         n = ast_child(n, 0);
         continue;
       }
     }
     if (!pending.count)
-      return true;
+      return WALK_COMPLETE;
     n = WORK_POP(pending);
   }
 }

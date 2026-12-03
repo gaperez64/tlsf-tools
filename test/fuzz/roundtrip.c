@@ -11,8 +11,8 @@ static char *printed(const TlsfSpec *spec, size_t *size) {
   FILE *stream = open_memstream(&text, size);
   if (!stream)
     return NULL;
-  print_tlsf(stream, spec, true);
-  if (fclose(stream) != 0) {
+  bool ok = print_tlsf(stream, spec, true);
+  if (fclose(stream) != 0 || !ok) {
     free(text);
     return NULL;
   }

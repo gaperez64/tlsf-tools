@@ -273,8 +273,8 @@ int main(int argc, char *argv[]) {
     spec_free(spec);
     return 1;
   }
-  print_tlsf(out, spec, /*include_global=*/!to_basic);
-  bool printed = !arena_failed(spec->arena) && !ferror(out);
+  bool printed = print_tlsf(out, spec, /*include_global=*/!to_basic) &&
+                 !arena_failed(spec->arena);
   if ((output_file ? fclose(out) : fflush(out)) != 0 || !printed) {
     fprintf(stderr, "tlsf2tlsf: output failed\n");
     free(provenance_bytes);

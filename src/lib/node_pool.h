@@ -2,6 +2,7 @@
 #define TLSF_NODE_POOL_H
 
 #include "node_memo.h"
+#include "work_stack.h"
 
 // Expanded formulas only. The first pool may reuse nodes owned by the caller.
 typedef struct {
@@ -11,6 +12,7 @@ typedef struct {
   Node **slots;
   size_t count, capacity;
   NodeMemo syntax;
+  WorkStack constant_scratch;
 } NodePool;
 
 unsigned formula_arity(NodeKind kind);
@@ -34,7 +36,7 @@ static inline Node *make_binary(NodePool *p, NodeKind k, Node *l, Node *r) {
   return pool_intern(p, &(Node){.kind = k, .lhs = l, .rhs = r});
 }
 
-bool has_boolean_absorber(Arena *arena, const Node *n, NodeKind parent,
+bool has_boolean_absorber(NodePool *p, const Node *n, NodeKind parent,
                           bool finite);
 
 static inline bool boolean_absorber(NodeKind op, NodeKind child) {

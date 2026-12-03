@@ -456,18 +456,27 @@ static WalkAction check_next(const Node *n, void *ctx) {
   return WALK_CHILDREN;
 }
 
+static bool validate_tree(const TlsfSpec *s, const Node *n,
+                          WalkAction (*check)(const Node *, void *),
+                          const char *prog) {
+  WalkResult result = ast_preorder(s->arena, n, check, (void *)prog);
+  if (result == WALK_FAILED)
+    fprintf(tlsf_diagnostic_stream(), "%s: validation ran out of memory\n",
+            prog);
+  return result == WALK_COMPLETE;
+}
+
 bool spec_validate_semantics(const TlsfSpec *s, const char *prog) {
   if (semantics_is_finite(s->info.semantics))
     return true;
   for (uint16_t i = 0; i < s->def_count; i++)
-    if (!ast_preorder(s->arena, s->defs[i].body, check_next, (void *)prog))
+    if (!validate_tree(s, s->defs[i].body, check_next, prog))
       return false;
   const FormulaList *lists[] = {&s->initially, &s->require, &s->assume,
                                 &s->preset,    &s->assert_, &s->guarantee};
   for (unsigned l = 0; l < sizeof lists / sizeof *lists; ++l)
     for (uint32_t i = 0; i < lists[l]->count; ++i)
-      if (!ast_preorder(s->arena, lists[l]->formulas[i], check_next,
-                        (void *)prog))
+      if (!validate_tree(s, lists[l]->formulas[i], check_next, prog))
         return false;
   return true;
 }
@@ -552,8 +561,7 @@ bool spec_validate_ltlxba_atoms(const TlsfSpec *s, const char *prog) {
                                 &s->preset,    &s->assert_, &s->guarantee};
   for (size_t l = 0; l < sizeof lists / sizeof lists[0]; l++)
     for (uint32_t i = 0; i < lists[l]->count; i++)
-      if (!ast_preorder(s->arena, lists[l]->formulas[i], check_atom,
-                        (void *)prog))
+      if (!validate_tree(s, lists[l]->formulas[i], check_atom, prog))
         return false;
   return true;
 }

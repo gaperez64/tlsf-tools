@@ -439,7 +439,7 @@ static void expand_source(const char *source_path,
   assert(tlsf_pipeline_expand_spec(spec, &override, 1, provenance, hash, false,
                                    NULL) == 0);
   assert(fclose(provenance) == 0);
-  print_tlsf(stdout, spec, false);
+  assert(print_tlsf(stdout, spec, false));
   spec_free(spec);
   free(source);
 }

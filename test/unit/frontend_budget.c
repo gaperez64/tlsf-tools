@@ -2,6 +2,7 @@
 // Exercise allocation-free stages directly, as well as the shared pipeline.
 #include "../../src/lib/expand.c"
 #include "../../src/lib/provenance.c"
+#include "tlsf/pipeline.h"
 #include <stdlib.h>
 
 typedef struct {
@@ -235,9 +236,14 @@ static void strings_and_printing(void) {
         (Node){.kind = NODE_OR, .lhs = &nodes[i - 1], .rhs = &nodes[i - 1]};
   stop = (Stop){.stop = 2};
   arena_set_budget(a, stop_budget, &stop);
-  print_tlsf_formula_checked(out, &nodes[15], a);
+  assert(!print_tlsf_formula_checked(out, &nodes[15], a));
   assert(stop.polls == 2 && !stop.allocations && a->failed);
   arena_free(a);
+  assert(print_tlsf_formula(out, &nodes[0]));
+  fclose(out);
+
+  out = fopen("/dev/null", "r");
+  assert(out && !print_tlsf_formula(out, &nodes[0]));
   fclose(out);
 }
 
@@ -260,6 +266,39 @@ static void temporary_storage(void) {
     fputs("test", out);
   assert(fclose(out) != 0 && arena_failed(a) && !bytes);
   arena_free(a);
+}
+
+static void semantics_budget(void) {
+  FILE *in = tmpfile();
+  assert(in);
+  fputs("INFO { SEMANTICS: Mealy TARGET: Mealy } MAIN { GUARANTEES {", in);
+  // One stack spill per formula, enough to reach a budget poll in validation.
+  for (unsigned i = 0; i < 4097; ++i) {
+    for (unsigned j = 0; j < 17; ++j)
+      fputs("p && ", in);
+    fputs("p;", in);
+  }
+  fputs("} }", in);
+  rewind(in);
+  Stop stop = {0};
+  TlsfSpec *spec =
+      spec_parse_budgeted(in, "frontend-budget", stop_budget, &stop);
+  assert(spec);
+  spec_free(spec);
+
+  // Allow the same parse, then cancel on the validator's first budget charge.
+  stop =
+      (Stop){.stop = stop.polls + 1, .stop_allocations = stop.allocations + 1};
+  TlsfPipelineError error;
+  TlsfPipelineOptions opts = {.error = &error,
+                              .frontend_cancelled = stop_budget,
+                              .frontend_cancel_ctx = &stop};
+  rewind(in);
+  assert(!tlsf_pipeline_load(in, &opts));
+  assert(error.status == TLSF_PIPELINE_LIMIT &&
+         !strcmp(error.stage, "semantics"));
+  assert(strstr(error.message, "out of memory"));
+  fclose(in);
 }
 
 static void generated_trees(void) {
@@ -299,6 +338,7 @@ int main(void) {
   provenance_stages();
   strings_and_printing();
   temporary_storage();
+  semantics_budget();
   generated_trees();
   return 0;
 }

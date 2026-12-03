@@ -550,7 +550,7 @@ static char *expansion_text(const TlsfSpec *spec) {
   size_t size = 0;
   FILE *out = open_memstream(&text, &size);
   CHECK(out);
-  print_tlsf(out, spec, true);
+  CHECK(print_tlsf(out, spec, true));
   CHECK(fclose(out) == 0 && text);
   return text;
 }

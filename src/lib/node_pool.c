@@ -1,4 +1,3 @@
-#include "work_stack.h"
 #include "node_pool.h"
 #include "arena_budget.h"
 
@@ -197,7 +196,7 @@ typedef struct {
 } ConstantEntry;
 
 // Keep recent answers on the stack when looking through shared operands.
-static NodeKind constant_value(Arena *arena, ConstantEntry cache[64],
+static NodeKind constant_value(NodePool *p, ConstantEntry cache[64],
                                const Node *n, bool finite) {
   typedef struct {
     const Node *node;
@@ -205,6 +204,8 @@ static NodeKind constant_value(Arena *arena, ConstantEntry cache[64],
     bool have_right;
   } Frame;
   WORK_STACK(Frame, parents);
+  if (p->constant_scratch.items)
+    parents = p->constant_scratch;
   NodeKind value;
   for (;;) {
     unsigned arity = formula_arity(n->kind);
@@ -214,7 +215,7 @@ static NodeKind constant_value(Arena *arena, ConstantEntry cache[64],
     else if (cache[slot].node == n)
       value = cache[slot].value;
     else {
-      if (!WORK_PUSH(parents, arena, (Frame){.node = n}))
+      if (!WORK_PUSH(parents, p->arena, (Frame){.node = n}))
         return NODE_AP;
       n = arity == 2 ? n->rhs : n->arg;
       continue;
@@ -253,12 +254,15 @@ static NodeKind constant_value(Arena *arena, ConstantEntry cache[64],
       cache[slot] = (ConstantEntry){n, value};
       --parents.count;
     }
-    if (!parents.count)
+    if (!parents.count) {
+      if (parents.items != parents_local)
+        p->constant_scratch = parents;
       return value;
+    }
   }
 }
 
-bool has_boolean_absorber(Arena *arena, const Node *n, NodeKind parent,
+bool has_boolean_absorber(NodePool *p, const Node *n, NodeKind parent,
                           bool finite) {
   // A nonabsorbing conjunction has no false conjunct anywhere on its spine.
   // The same holds for true disjuncts, under either NNF polarity.
@@ -270,10 +274,8 @@ bool has_boolean_absorber(Arena *arena, const Node *n, NodeKind parent,
   if (!formula_arity(n->rhs->kind) && !formula_arity(n->lhs->kind))
     return false;
   ConstantEntry cache[64] = {0};
-  return boolean_absorber(n->kind,
-                          constant_value(arena, cache, n->rhs, finite)) ||
-         boolean_absorber(n->kind,
-                          constant_value(arena, cache, n->lhs, finite));
+  return boolean_absorber(n->kind, constant_value(p, cache, n->rhs, finite)) ||
+         boolean_absorber(n->kind, constant_value(p, cache, n->lhs, finite));
 }
 
 void pool_free_tables(NodePool *p) {

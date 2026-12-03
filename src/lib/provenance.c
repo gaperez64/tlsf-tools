@@ -18,8 +18,8 @@ static char *formula_text(Arena *arena, const Node *node) {
   FILE *stream = frontend_memstream(arena, &buf, &size);
   if (!stream)
     return nullptr;
-  print_tlsf_formula_checked(stream, node, arena);
-  if (fclose(stream) != 0 || arena_failed(arena)) {
+  bool printed = print_tlsf_formula_checked(stream, node, arena);
+  if (fclose(stream) != 0 || !printed || arena_failed(arena)) {
     free(buf);
     return nullptr;
   }
@@ -335,8 +335,8 @@ static void emit_signal(JsonBuilder *builder, yyjson_mut_val *signals,
               : 1u);
   bool derived = signal->origin_is_bus && !signal->origin_is_enum &&
                  !signal->origin_is_encoded_bit &&
-                 !ast_preorder(source->arena, signal->origin_width_expr,
-                               check_definition_call, nullptr);
+                 ast_preorder(source->arena, signal->origin_width_expr,
+                              check_definition_call, nullptr) == WALK_STOPPED;
   const char *width_kind = !signal->origin_is_bus   ? "scalar"
                            : signal->origin_is_enum ? "enum-encoding"
                            : signal->origin_is_encoded_bit
@@ -434,7 +434,12 @@ static void emit_conjunct_row(ConjunctWriter *writer, const Node *node,
     return;
   }
   SignalRefs refs = {.spec = writer->spec, .used = used};
-  ast_preorder(writer->spec->arena, formula, mark_atom, &refs);
+  if (ast_preorder(writer->spec->arena, formula, mark_atom, &refs) !=
+      WALK_COMPLETE) {
+    writer->failed = true;
+    free(used);
+    return;
+  }
   writer->unresolved |= refs.unresolved;
   yyjson_mut_val *signals = jb_arr(builder);
   for (uint32_t i = 0; i < count; i++) {

@@ -40,5 +40,18 @@ definition = f"GLOBAL {{ DEFINITIONS {{ choose = {guard} : a otherwise : b; }} }
 assert run(convert, spec(f"({numbers} == 5000) && (SIZE ({domain}) == 1) && choose")
            .replace("MAIN", definition + "MAIN")) == "true && true && a"
 
+# The token after the second element selects a list or a stepped range.
+second = " + ".join(["1"] * 20_000)
+assert run(convert, spec(f"SIZE ({{0, {second}}}) == 2")) == "true"
+assert run(convert, spec(f"SIZE ({{0, {second} .. 40000}}) == 3")) == "true"
+
+# A short binder can split deep in a deterministic parse. A long deferred
+# history must hit the GLR limit even if an earlier chain grew the stack.
+assert run(convert, spec("(" * 20_000 + "&&[0 < i < 2] a" + ")" * 20_000)) == "a"
+grown = "(" * 20_000 + "a" + ")" * 20_000
+rejected = subprocess.run([convert], input=spec(f"{grown} && &&[0 < i < {second}] a"),
+                          text=True, capture_output=True)
+assert rejected.returncode == 1 and "memory exhausted" in rejected.stderr, rejected.stderr
+
 # Each bounded operator expands its body before applying its own bounds.
 assert run(convert, spec("X[0] G[0:0] F[0:0] " * 5000 + "a")) == "a"

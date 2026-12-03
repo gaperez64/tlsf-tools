@@ -90,9 +90,8 @@ static int expand_spec_impl(TlsfSpec *spec, const ParamOverride *overrides,
   spec->capture_provenance = provenance_out || require_unambiguous_origin;
   if (expand(spec, overrides, count) != 0)
     return pipeline_error(error, -1,
-                          spec->arena->cancelled && spec->arena->failed
-                              ? TLSF_PIPELINE_LIMIT
-                              : TLSF_PIPELINE_DECLINED,
+                          arena_failed(spec->arena) ? TLSF_PIPELINE_LIMIT
+                                                    : TLSF_PIPELINE_DECLINED,
                           "expand", "TLSF expansion failed");
   if (require_unambiguous_origin && spec->provenance_ambiguous)
     return pipeline_error(error, -2, TLSF_PIPELINE_DECLINED, "provenance",

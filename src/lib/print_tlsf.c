@@ -276,12 +276,12 @@ static bool print_tree(FILE *out, const Node *root, Arena *arena, bool cases) {
   return ok && !ferror(out);
 }
 
-void print_tlsf_formula(FILE *out, const Node *formula) {
-  print_tree(out, formula, nullptr, false);
+bool print_tlsf_formula(FILE *out, const Node *formula) {
+  return print_tree(out, formula, nullptr, false);
 }
 
-void print_tlsf_formula_checked(FILE *out, const Node *formula, Arena *arena) {
-  print_tree(out, formula, arena, false);
+bool print_tlsf_formula_checked(FILE *out, const Node *formula, Arena *arena) {
+  return print_tree(out, formula, arena, false);
 }
 
 // True when `sd` is re-emitted as `TYPE name;`: its enum type is still
@@ -295,7 +295,7 @@ static bool prints_enum_type(const TlsfSpec *spec, const SignalDecl *sd,
 // Print one INPUTS/OUTPUTS subsection.  A bus prints its declared range; when
 // the bounds are parametric expressions (non-expanded re-emission) those are
 // printed faithfully, otherwise the resolved integer bounds are used.
-static void print_signal_list(FILE *out, const char *subsection,
+static bool print_signal_list(FILE *out, const char *subsection,
                               const TlsfSpec *spec, const SignalDecl *sigs,
                               uint32_t count, bool include_global) {
   fprintf(out, "  %s {\n", subsection);
@@ -310,18 +310,20 @@ static void print_signal_list(FILE *out, const char *subsection,
       continue;
     }
     fprintf(out, "    %s[", sd->name);
-    if (sd->bus_lo_expr)
-      print_tree(out, sd->bus_lo_expr, spec->arena, false);
-    else
+    if (sd->bus_lo_expr) {
+      if (!print_tree(out, sd->bus_lo_expr, spec->arena, false))
+        return false;
+    } else
       fprintf(out, "%u", sd->bus_lo);
     fprintf(out, "..");
-    if (sd->bus_hi_expr)
-      print_tree(out, sd->bus_hi_expr, spec->arena, false);
-    else
+    if (sd->bus_hi_expr) {
+      if (!print_tree(out, sd->bus_hi_expr, spec->arena, false))
+        return false;
+    } else
       fprintf(out, "%u", sd->bus_hi);
     fprintf(out, "];\n");
   }
-  fprintf(out, "  }\n\n");
+  return fprintf(out, "  }\n\n") >= 0;
 }
 
 // The validity formula of a signal printed as `TYPE name;`: re-parsing the
@@ -340,23 +342,24 @@ static bool is_implicit_formula(const TlsfSpec *spec, const Node *formula,
   return false;
 }
 
-static void print_formula_list(FILE *out, const TlsfSpec *spec,
+static bool print_formula_list(FILE *out, const TlsfSpec *spec,
                                const FormulaList *list, const char *subsection,
                                bool include_global) {
   uint32_t shown = 0;
   for (uint32_t i = 0; i < list->count; i++)
     shown += !is_implicit_formula(spec, list->formulas[i], include_global);
   if (shown == 0)
-    return;
+    return true;
   fprintf(out, "    %s {\n", subsection);
   for (uint32_t i = 0; i < list->count; i++) {
     if (is_implicit_formula(spec, list->formulas[i], include_global))
       continue;
     fprintf(out, "      ");
-    print_tree(out, list->formulas[i], spec->arena, false);
+    if (!print_tree(out, list->formulas[i], spec->arena, false))
+      return false;
     fprintf(out, ";\n");
   }
-  fprintf(out, "    }\n\n");
+  return fprintf(out, "    }\n\n") >= 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -372,10 +375,10 @@ static void print_formula_list(FILE *out, const TlsfSpec *spec,
 // non-expanded spec (e.g. for plain parameter substitution).
 // ---------------------------------------------------------------------------
 
-static void print_global(FILE *out, const TlsfSpec *spec) {
+static bool print_global(FILE *out, const TlsfSpec *spec) {
   if (spec->param_count == 0 && spec->def_count == 0 &&
       spec->enum_type_count == 0)
-    return;
+    return true;
 
   fprintf(out, "GLOBAL {\n\n");
 
@@ -417,16 +420,17 @@ static void print_global(FILE *out, const TlsfSpec *spec) {
         fprintf(out, ")");
       }
       fprintf(out, " = ");
-      print_tree(out, d->body, spec->arena, d->body->kind == NODE_ITE);
+      if (!print_tree(out, d->body, spec->arena, d->body->kind == NODE_ITE))
+        return false;
       fprintf(out, ";\n");
     }
     fprintf(out, "  }\n\n");
   }
 
-  fprintf(out, "}\n\n");
+  return fprintf(out, "}\n\n") >= 0;
 }
 
-void print_tlsf(FILE *out, const TlsfSpec *spec, bool include_global) {
+bool print_tlsf(FILE *out, const TlsfSpec *spec, bool include_global) {
   // ---- INFO block ----
   fprintf(out, "INFO {\n");
 
@@ -452,24 +456,29 @@ void print_tlsf(FILE *out, const TlsfSpec *spec, bool include_global) {
   fprintf(out, "}\n\n");
 
   // ---- GLOBAL block (optional) ----
-  if (include_global)
-    print_global(out, spec);
+  if (include_global && !print_global(out, spec))
+    return false;
 
   // ---- MAIN block ----
   fprintf(out, "MAIN {\n\n");
 
-  print_signal_list(out, "INPUTS", spec, spec->inputs, spec->input_count,
-                    include_global);
-  print_signal_list(out, "OUTPUTS", spec, spec->outputs, spec->output_count,
-                    include_global);
+  if (!print_signal_list(out, "INPUTS", spec, spec->inputs, spec->input_count,
+                         include_global) ||
+      !print_signal_list(out, "OUTPUTS", spec, spec->outputs,
+                         spec->output_count, include_global))
+    return false;
 
-  // Formula subsections
-  print_formula_list(out, spec, &spec->initially, "INITIALLY", include_global);
-  print_formula_list(out, spec, &spec->preset, "PRESET", include_global);
-  print_formula_list(out, spec, &spec->require, "REQUIRE", include_global);
-  print_formula_list(out, spec, &spec->assert_, "ASSERT", include_global);
-  print_formula_list(out, spec, &spec->assume, "ASSUME", include_global);
-  print_formula_list(out, spec, &spec->guarantee, "GUARANTEE", include_global);
+  if (!print_formula_list(out, spec, &spec->initially, "INITIALLY",
+                          include_global) ||
+      !print_formula_list(out, spec, &spec->preset, "PRESET", include_global) ||
+      !print_formula_list(out, spec, &spec->require, "REQUIRE",
+                          include_global) ||
+      !print_formula_list(out, spec, &spec->assert_, "ASSERT",
+                          include_global) ||
+      !print_formula_list(out, spec, &spec->assume, "ASSUME", include_global) ||
+      !print_formula_list(out, spec, &spec->guarantee, "GUARANTEE",
+                          include_global))
+    return false;
 
-  fprintf(out, "}\n");
+  return fputs("}\n", out) >= 0 && !ferror(out);
 }

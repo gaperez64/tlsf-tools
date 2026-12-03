@@ -207,9 +207,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     spec_free(parsed);
     return 0;
   }
-  print_tlsf(stream, parsed, true);
+  bool wrote_spec = print_tlsf(stream, parsed, true);
   spec_free(parsed);
-  if (fclose(stream)) {
+  if (fclose(stream) || !wrote_spec) {
     free(printed);
     return 0;
   }

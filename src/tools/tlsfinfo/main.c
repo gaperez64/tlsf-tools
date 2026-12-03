@@ -337,6 +337,11 @@ int main(int argc, char *argv[]) {
     }
     // GR(k) over the full Boolean-combination-of-GF/FG liveness fragment.
     int level = gr_level(spec);
+    if (arena_failed(spec->arena)) {
+      fprintf(stderr, "tlsfinfo: GR(k) check ran out of memory\n");
+      rc = 1;
+      break;
+    }
     if (level < 0)
       fprintf(out, "NOT in GR\n");
     else

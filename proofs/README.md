@@ -145,9 +145,9 @@ High-level expansion and infinite-word Sickert soundness remain unproved.
 | `src/lib/rewrite.c:32–169` | Structural `DecidableEq (Formula α)`, `simplify_weak_local`, `simplify_exact`; finite weak-X-false guard at lines 87–93 |
 | `src/lib/rewrite.c:172–280` | `globally_form_exact`, `weakUntil_false_right` and the finite G, W and R endpoint theorems. `weakUntil_disjunct`, `release_conjunct` and `weakUntil_complement` cover the local folds before the diagnostic |
 | `src/lib/rewrite.h:39–63`; `src/lib/rewrite.c:229–320` | `Flags`, ordered `apply_local`, `apply_local_exact` |
-| `src/lib/rewrite.c:322–385` | `bottom_up`, `rw_pass`, `rw_pass_exact`; atom cases bypass local rewriting. `globally_idem` covers the early fold of nested G |
-| `src/lib/rewrite.c:12,388–503` | `RW_FIXPOINT_CAP = 200`, `rewrite_loop`, `apply_rewrites`, `apply_rewrites_exact` for the candidate tree. When weak simplification is active, the driver folds the tree before expanding excluded R and W. C checks the surviving operators before returning the tree |
-| `src/lib/rewrite.c:524–566` | `rewrite_decompose`, `conjoin`, `decompose_sat`, `decompose_exact` |
+| `src/lib/rewrite.c:322–384` | `bottom_up`, `rw_pass`, `rw_pass_exact`; atom cases bypass local rewriting. `globally_idem` covers the early fold of nested G |
+| `src/lib/rewrite.c:12,387–502` | `RW_FIXPOINT_CAP = 200`, `rewrite_loop`, `apply_rewrites`, `apply_rewrites_exact` for the candidate tree. When weak simplification is active, the driver folds the tree before expanding excluded R and W. C checks the surviving operators before returning the tree |
+| `src/lib/rewrite.c:523–565` | `rewrite_decompose`, `conjoin`, `decompose_sat`, `decompose_exact` |
 | `src/lib/normalize.c:761–854` | `pre_local`, `pre_walk`, `pre_weak`, `pre_weak_exact` on expanded constructors; local indexed reconstruction is covered by NextStrength |
 | `src/lib/normalize.c:628–701` | `NextStrength.indexed`, `weakUnary`, `preIndexedX`; `preIndexedX_lower` and branch equivalences |
 | `src/lib/normalize.c:860–892` | `pre_spine_split`, `pre_spine_split_exact` on the core; local indexed distribution is covered by NextStrength |

@@ -52,7 +52,7 @@ Node *nnf_cached(NodePool *p, NodeMemo *memo, Node *n, bool positive,
       Node *atom = pool_intern(p, &(Node){.kind = NODE_AP, .name = n->name});
       result = positive ? atom : make_unary(p, NODE_NOT, atom);
     } else if (!(result = (Node *)node_memo_get(memo, key))) {
-      if (fold && has_boolean_absorber(p->arena, n, parent, finite)) {
+      if (fold && has_boolean_absorber(p, n, parent, finite)) {
         result = make_const(p, (k == NODE_OR) == positive);
         node_memo_put(p->arena, memo, key, (uintptr_t)result);
       } else {
