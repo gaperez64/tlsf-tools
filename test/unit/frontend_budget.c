@@ -89,6 +89,25 @@ static void comparisons(void) {
   assert(value_equal(a, &lv, &rv) == -1);
   assert(stop.polls == 2 && stop.allocations == 0);
   arena_free(a);
+
+  // A mismatch leaves pending siblings. The next comparison starts empty and
+  // can finish in the same spill buffer with further allocation disabled.
+  a = arena_new(128);
+  assert(a);
+  Node left[65] = {{.kind = NODE_TRUE}}, right[65] = {{.kind = NODE_FALSE}};
+  for (unsigned i = 1; i < 65; i++) {
+    left[i] = (Node){.kind = NODE_AND, .lhs = &left[i - 1], .rhs = &left[0]};
+    right[i] = (Node){.kind = NODE_AND, .lhs = &right[i - 1], .rhs = &left[0]};
+  }
+  right[64].rhs = &right[0];
+  assert(!node_structural_equal(a, &left[64], &right[64]) && !arena_failed(a));
+  used = a->head->used;
+  right[1].lhs = right[64].rhs = &left[0];
+  stop = (Stop){.max_allocation = 1};
+  arena_set_budget(a, stop_budget, &stop);
+  assert(node_structural_equal(a, &left[64], &right[64]));
+  assert(!stop.allocations && a->head->used == used);
+  arena_free(a);
 }
 
 static void substitution_search(void) {

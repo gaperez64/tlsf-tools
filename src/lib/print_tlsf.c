@@ -271,8 +271,6 @@ static bool print_tree(FILE *out, const Node *root, Arena *arena, bool cases) {
   descend:;
   }
 #undef CHILD
-  if (!arena)
-    WORK_FREE(parents);
   return ok && !ferror(out);
 }
 

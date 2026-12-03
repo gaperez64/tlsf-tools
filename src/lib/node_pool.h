@@ -2,7 +2,6 @@
 #define TLSF_NODE_POOL_H
 
 #include "node_memo.h"
-#include "work_stack.h"
 
 // Expanded formulas only. The first pool may reuse nodes owned by the caller.
 typedef struct {
@@ -12,7 +11,6 @@ typedef struct {
   Node **slots;
   size_t count, capacity;
   NodeMemo syntax;
-  WorkStack constant_scratch;
 } NodePool;
 
 unsigned formula_arity(NodeKind kind);

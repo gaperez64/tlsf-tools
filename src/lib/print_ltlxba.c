@@ -254,7 +254,6 @@ static void emit(Printer *out, const Node *n, bool full, bool finite,
     if (!parents.count)
       break;
   }
-  WORK_FREE(parents);
 }
 
 // ---------------------------------------------------------------------------

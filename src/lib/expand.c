@@ -966,8 +966,6 @@ static bool node_structural_equal(Arena *arena, const Node *lhs,
     rhs = pair.right;
   }
 done:
-  if (!arena)
-    WORK_FREE(pending);
   return equal;
 }
 

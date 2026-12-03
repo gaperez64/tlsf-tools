@@ -404,6 +404,5 @@ void *tlsf_ast_accept(const TlsfAstNode *node, const TlsfAstVisitor *visitor,
       break;
     result = nullptr;
   }
-  WORK_FREE(parents);
   return result;
 }

@@ -1,4 +1,5 @@
 #include "node_pool.h"
+#include "work_stack.h"
 #include "arena_budget.h"
 
 #include <assert.h>
@@ -204,8 +205,6 @@ static NodeKind constant_value(NodePool *p, ConstantEntry cache[64],
     bool have_right;
   } Frame;
   WORK_STACK(Frame, parents);
-  if (p->constant_scratch.items)
-    parents = p->constant_scratch;
   NodeKind value;
   for (;;) {
     unsigned arity = formula_arity(n->kind);
@@ -254,11 +253,8 @@ static NodeKind constant_value(NodePool *p, ConstantEntry cache[64],
       cache[slot] = (ConstantEntry){n, value};
       --parents.count;
     }
-    if (!parents.count) {
-      if (parents.items != parents_local)
-        p->constant_scratch = parents;
+    if (!parents.count)
       return value;
-    }
   }
 }
 
