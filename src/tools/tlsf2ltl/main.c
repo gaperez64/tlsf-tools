@@ -34,7 +34,7 @@ static void usage(const char *prog) {
       "  --fair-environment           require every Boolean input to visit\n"
       "                               both values infinitely often\n"
       "  --parenthesize               fully parenthesise (default: minimal\n"
-      "                               parentheses by operator precedence)\n"
+      "                               parentheses per TLSF v1.2 Table 1)\n"
       "  --param NAME=VALUE           override a parameter (repeatable)\n"
       "  --overwrite-semantics VALUE  replace the spec's SEMANTICS\n"
       "  --overwrite-target VALUE     replace the spec's TARGET\n"

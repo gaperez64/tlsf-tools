@@ -5,54 +5,55 @@
 #include <assert.h>
 #include <ctype.h>
 
-// ---------------------------------------------------------------------------
-// Operator precedence (matches the ASCII LTL dialect and the TLSF arXiv
-// papers).
-//
-// Binding strength, tightest first:
-//   5  unary:  !  X  F  G   (and X[!])
-//   4  binary temporal:  U  R  W  M
-//   3  &&
-//   2  ||
-//   1  ->  <->
-// Atoms have "infinite" precedence and never need parentheses.
-//
-// Associativity: && and || are left-associative; U/R/W/M and ->/<-> are
-// right-associative (so `a -> b -> c` is `a -> (b -> c)`).
-//
-// In the precedence-aware (default) mode a subformula is parenthesised only
-// when its operator binds more loosely than the position it sits in.  In full
-// mode every compound subformula is parenthesised.
-//
-// The precedence and parenthesisation logic is dialect-independent; only the
-// operator spellings differ (see LtlSyntax below).
-// ---------------------------------------------------------------------------
-
-#define PREC_ATOM 100
-
-static int prec_of(const Node *n) {
-  switch (n->kind) {
-  case NODE_IMPL:
-  case NODE_EQUIV:
-    return 1;
-  case NODE_OR:
-    return 2;
-  case NODE_AND:
-    return 3;
-  case NODE_U:
-  case NODE_R:
-  case NODE_W:
-  case NODE_M:
-    return 4;
+// TLSF v1.2, Table 1 (arXiv:2303.03839), rows 11–17. Smaller row
+// numbers bind tighter. In every dialect &&, || and R associate left, while
+// ->, <->, W and U associate right. Mixed ->/<-> operands are grouped
+// for readability. Strong release (M) has no row in Table 1.
+static int precedence(NodeKind kind) {
+  switch (kind) {
   case NODE_NOT:
   case NODE_X:
   case NODE_X_STRONG:
   case NODE_F:
   case NODE_G:
-    return 5;
+    return 11;
+  case NODE_AND:
+    return 12;
+  case NODE_OR:
+    return 13;
+  case NODE_IMPL:
+  case NODE_EQUIV:
+    return 14;
+  case NODE_W:
+    return 15;
+  case NODE_U:
+    return 16;
+  case NODE_R:
+    return 17;
   default:
-    return PREC_ATOM;
+    assert(false && "operator outside Table 1");
+    return 0;
   }
+}
+
+static bool needs_parens(NodeKind child, const Node *parent, bool right,
+                         bool full) {
+  if (child == NODE_AP || child == NODE_TRUE || child == NODE_FALSE)
+    return false;
+  if (full || !parent)
+    return full;
+  NodeKind op = parent->kind;
+  if (op == NODE_M || child == NODE_M)
+    return true;
+  int row = precedence(child), parent_row = precedence(op);
+  if (row != parent_row)
+    return row > parent_row;
+  if (parent_row == 11)
+    return false; // Stacked unary operators.
+  if (child != op)
+    return true; // Mixed implication and equivalence.
+  bool left_assoc = op == NODE_AND || op == NODE_OR || op == NODE_R;
+  return right == left_assoc;
 }
 
 // ---------------------------------------------------------------------------
@@ -127,7 +128,7 @@ static const LtlSyntax SYNTAX_LTLXBA = {
     .emit_atom = atom_plain,
 };
 
-// Pure-LTL ASCII, matching `syfco -f ltl` (keeps W/R/M unrewritten).
+// Pure-LTL ASCII spellings (including W, R and M).
 // Currently identical to ltlxba; kept distinct so the two can diverge (e.g.
 // should ltlxba ever rewrite W for classic ltl2ba).
 static const LtlSyntax SYNTAX_LTL = {
@@ -187,42 +188,30 @@ static const LtlSyntax *syntax_for(LtlFormat fmt) {
 // Emitter
 // ---------------------------------------------------------------------------
 
-// Forward declaration.
-static void emit(Printer *out, const Node *n, int min_prec, bool full,
-                 bool finite, const LtlSyntax *s);
+static void emit(Printer *out, const Node *n, const Node *parent, bool right,
+                 bool full, bool finite, const LtlSyntax *s);
 
-// Print a unary operator `op` applied to `arg`.  Unary operators are
-// right-associative, so the operand is emitted at the operator's own level.
-static void emit_unary(Printer *out, const char *op, const Node *arg, bool full,
+static void emit_unary(Printer *out, const char *op, const Node *n, bool full,
                        bool finite, const LtlSyntax *s) {
   put_text(out, op);
-  emit(out, arg, 5, full, finite, s);
+  emit(out, n->arg, n, true, full, finite, s);
 }
 
-// Print a binary operator.  `lassoc` selects left- vs right-associativity.
-static void emit_binary(Printer *out, const Node *n, const char *op, int prec,
-                        bool lassoc, bool full, bool finite,
-                        const LtlSyntax *s) {
-  // left-assoc:  left at `prec`,   right at `prec+1`
-  // right-assoc: left at `prec+1`, right at `prec`
-  int left_min = lassoc ? prec : prec + 1;
-  int right_min = lassoc ? prec + 1 : prec;
-  emit(out, n->lhs, left_min, full, finite, s);
+static void emit_binary(Printer *out, const Node *n, const char *op, bool full,
+                        bool finite, const LtlSyntax *s) {
+  emit(out, n->lhs, n, false, full, finite, s);
   put_text(out, op);
-  emit(out, n->rhs, right_min, full, finite, s);
+  emit(out, n->rhs, n, true, full, finite, s);
 }
 
 // `finite` selects finite-word (LTLf) rendering: the strong next X[!] is kept
 // distinct from the weak next X (they coincide on infinite words, so for
 // infinite semantics both print as X).
-static void emit(Printer *out, const Node *n, int min_prec, bool full,
-                 bool finite, const LtlSyntax *s) {
+static void emit(Printer *out, const Node *n, const Node *parent, bool right,
+                 bool full, bool finite, const LtlSyntax *s) {
   assert(n);
 
-  int p = prec_of(n);
-  // Atoms (p == PREC_ATOM) are never wrapped.
-  bool paren = (p < PREC_ATOM) && (full || p < min_prec);
-
+  bool paren = needs_parens(n->kind, parent, right, full);
   if (paren)
     put_char('(', out);
 
@@ -238,47 +227,47 @@ static void emit(Printer *out, const Node *n, int min_prec, bool full,
     break;
 
   case NODE_NOT:
-    emit_unary(out, s->op_not, n->arg, full, finite, s);
+    emit_unary(out, s->op_not, n, full, finite, s);
     break;
   case NODE_X:
-    emit_unary(out, s->op_x, n->arg, full, finite, s);
+    emit_unary(out, s->op_x, n, full, finite, s);
     break;
   // Strong next: X[!] under finite-word semantics, plain X otherwise (the two
   // agree on infinite words).
   case NODE_X_STRONG:
-    emit_unary(out, finite ? s->op_xstrong_fin : s->op_xstrong_inf, n->arg,
-               full, finite, s);
+    emit_unary(out, finite ? s->op_xstrong_fin : s->op_xstrong_inf, n, full,
+               finite, s);
     break;
   case NODE_F:
-    emit_unary(out, s->op_f, n->arg, full, finite, s);
+    emit_unary(out, s->op_f, n, full, finite, s);
     break;
   case NODE_G:
-    emit_unary(out, s->op_g, n->arg, full, finite, s);
+    emit_unary(out, s->op_g, n, full, finite, s);
     break;
 
   case NODE_AND:
-    emit_binary(out, n, s->op_and, 3, true, full, finite, s);
+    emit_binary(out, n, s->op_and, full, finite, s);
     break;
   case NODE_OR:
-    emit_binary(out, n, s->op_or, 2, true, full, finite, s);
+    emit_binary(out, n, s->op_or, full, finite, s);
     break;
   case NODE_IMPL:
-    emit_binary(out, n, s->op_impl, 1, false, full, finite, s);
+    emit_binary(out, n, s->op_impl, full, finite, s);
     break;
   case NODE_EQUIV:
-    emit_binary(out, n, s->op_equiv, 1, false, full, finite, s);
+    emit_binary(out, n, s->op_equiv, full, finite, s);
     break;
   case NODE_U:
-    emit_binary(out, n, s->op_u, 4, false, full, finite, s);
+    emit_binary(out, n, s->op_u, full, finite, s);
     break;
   case NODE_R:
-    emit_binary(out, n, s->op_r, 4, false, full, finite, s);
+    emit_binary(out, n, s->op_r, full, finite, s);
     break;
   case NODE_W:
-    emit_binary(out, n, s->op_w, 4, false, full, finite, s);
+    emit_binary(out, n, s->op_w, full, finite, s);
     break;
   case NODE_M:
-    emit_binary(out, n, s->op_m, 4, false, full, finite, s);
+    emit_binary(out, n, s->op_m, full, finite, s);
     break;
 
   default:
@@ -299,7 +288,7 @@ bool print_ltl(FILE *out, const Node *root, LtlFormat fmt, bool full_parens,
   LtlSyntax s = *syntax_for(fmt);
   if (lower_atoms)
     s.emit_atom = atom_lower;
-  emit(&p, root, 1, full_parens, finite, &s);
+  emit(&p, root, nullptr, false, full_parens, finite, &s);
   put_char('\n', &p);
   return !p.failed && !ferror(p.file);
 }
@@ -361,7 +350,7 @@ bool print_quoted_ltl(FILE *out, const Node *root, bool finite,
   Printer p = {.file = out};
   LtlSyntax s = SYNTAX_LTL;
   s.emit_atom = lower_atoms ? atom_quoted_lower : atom_quoted;
-  emit(&p, root, 1, false, finite, &s);
+  emit(&p, root, nullptr, false, true, finite, &s);
   put_char('\n', &p);
   return !p.failed && !ferror(p.file);
 }

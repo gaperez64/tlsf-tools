@@ -132,8 +132,8 @@ for expression, expected in cases:
               "GLOBAL { DEFINITIONS { identity(value) = value; } } "
               f"MAIN {{ INPUTS {{ p; a; b; }} GUARANTEES {{ {expression}; }} }}")
     normalized = run([norm, "--pre-passes", args.pre_passes, "--passes", "off"], source)
-    direct = parse(run([ltl, "--format", "ltl"], source))
-    emitted = parse(run([ltl, "--format", "ltl"], normalized))
+    direct = parse(run([ltl, "--format", "ltl", "--parenthesize"], source))
+    emitted = parse(run([ltl, "--format", "ltl", "--parenthesize"], normalized))
     # An exact sequence check also detects incorrect counts which sampling
     # might miss. Expected syntax is constructed above without a C converter.
     if args.pre_passes == "pre-indexed-x":

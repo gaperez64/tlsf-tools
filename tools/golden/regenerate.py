@@ -9,6 +9,7 @@ from collections import Counter
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import runpy
 import subprocess
@@ -24,6 +25,28 @@ NAMES = ["unused_in", "req", "a", "unused_out", "c", "grant", "b"]
 def run(args, **kwargs):
     return subprocess.run(list(map(str, args)), capture_output=True, text=True,
                           timeout=kwargs.pop("timeout", 1800), **kwargs)
+
+
+def grouped(build, formula):
+    """Read current printer output with TLSF before independent evaluation."""
+    # Solver exports quote their atoms. Preserve them across TLSF parsing.
+    prefix = "quoted_atom_"
+    while prefix in formula:
+        prefix += "_"
+    quoted = {}
+
+    def alias(match):
+        name = f"{prefix}{len(quoted)}"
+        quoted[name] = match[0]
+        return name
+
+    body = re.sub(r'"[^"]+"', alias, formula)
+    # A hand-written verdict witness also uses the single-& LTL spelling.
+    body = re.sub(r"(?<!&)&(?!&)", "&&", body)
+    source = f"INFO {{ SEMANTICS: Finite,Mealy TARGET: Mealy }} MAIN {{ GUARANTEES {{ {body}; }} }}"
+    result = run([build / "tlsf2tlsf"], input=source, check=True)
+    tree = result.stdout.split("GUARANTEE {", 1)[1].split(";", 1)[0].strip()
+    return re.sub(prefix + r"\d+", lambda m: quoted[m[0]], tree) if quoted else tree
 
 
 def fingerprints():
@@ -185,13 +208,13 @@ def main():
             super().check(label, value)
             if label == "normalized" and self.name.startswith("norm-"):
                 original = next(v for k, v in self.records if k == "original")
-                sample_equivalent(original, value, count=512)
+                sample_equivalent(grouped(build, original), grouped(build, value), count=512)
                 totals["sampled_normalization_pairs"] += 1
             if label == "ast-export":
                 lines = value.splitlines()
                 for index, line in enumerate(lines):
                     if line.startswith("string: "):
-                        sample_equivalent(lines[index - 1].split(": ", 1)[1], line[8:], count=512)
+                        sample_equivalent(lines[index - 1].split(": ", 1)[1], grouped(build, line[8:]), count=512)
                         totals["sampled_api_pairs"] += 1
 
         def verdict(self, *args, **kwargs):
@@ -200,7 +223,10 @@ def main():
             fields = self.records[position][1]
             key = json.dumps(fields)
             if key not in cache:
-                cache[key] = verify_native_verdict(build, output, fields)
+                formula, inputs, outputs, finite, moore = fields
+                if not finite and not moore:
+                    formula = grouped(build, formula)
+                cache[key] = verify_native_verdict(build, output, [formula, inputs, outputs, finite, moore])
             actual = cache[key]
             if actual is not None:
                 assert actual == expected, (self.name, fields, actual, expected)
@@ -208,7 +234,7 @@ def main():
             return expected  # Historical data, never persisted as new evidence.
 
         def language(self, formula, names, words, actual):
-            assert membership(formula, names, words) == actual, (self.name, formula)
+            assert membership(grouped(build, formula), names, words) == actual, (self.name, formula)
             super().language(formula, names, words, actual)
 
         def finish(self):

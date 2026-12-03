@@ -3,15 +3,13 @@
 
 /// print_ltlxba.h — print LTL formulas in the ltlxba format.
 ///
-/// ltlxba is the format expected by ltl2ba, ASCII LTL consumers, and similar
-/// tools.  Operators:
+/// ltlxba is an ASCII spelling of LTL with these operators:
 ///   !φ   &&   ||   ->   <->
 ///   X φ  F φ  G φ  φ U ψ  φ R ψ  φ W ψ  φ M ψ
 ///
-/// By default output uses the minimal parentheses required by the operator
-/// precedence shared by ASCII LTL and the TLSF arXiv papers (tightest
-/// first):  unary (! X F G) > U R W M > && > || > -> <->.  Passing
-/// full_parens=true parenthesises every compound subformula instead.
+/// Minimal output follows TLSF v1.2 Table 1, with explicit grouping for M
+/// and mixed implication/equivalence. Set full_parens for external parsers
+/// to wrap every compound node in parentheses.
 
 #include "tlsf/ast.h"
 #include "classify.h"
@@ -22,7 +20,7 @@
 /// Output dialect for LTL formulas.  All three share the same precedence and
 /// parenthesisation logic; they differ only in operator spelling.
 ///   LTL_FMT_LTLXBA : ASCII LTL (default)
-///   LTL_FMT_LTL    : pure-LTL ASCII, matching `syfco -f ltl`
+///   LTL_FMT_LTL    : pure-LTL ASCII
 ///   LTL_FMT_LATEX  : LaTeX math (e.g. \land, \mathsf{G}, ...)
 typedef enum LtlFormat {
   LTL_FMT_LTLXBA,
@@ -57,9 +55,9 @@ typedef enum PrintMode {
 [[nodiscard]] bool print_ltl(FILE *out, const Node *root, LtlFormat fmt,
                              bool full_parens, bool finite, bool lower_atoms);
 
-/// Print LTL input with quoted atoms, preserving names such as Grant (which
-/// a classic unquoted parser otherwise reads as G rant). Includes a trailing
-/// newline.
+/// Print fully parenthesized solver input with quoted atoms, preserving names
+/// such as Grant (which a classic unquoted parser otherwise reads as G rant).
+/// Includes a trailing newline.
 [[nodiscard]] bool print_quoted_ltl(FILE *out, const Node *root, bool finite,
                                     bool lower_atoms);
 

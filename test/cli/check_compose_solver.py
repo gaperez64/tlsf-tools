@@ -82,7 +82,7 @@ exit "$SOLVER_STATUS"
                 assert '"p"' in formula and '"q"' in formula, formula
                 assert "c ins=" not in formula and "c outs=" not in formula, formula
                 if not finite and target == "Moore":
-                    assert 'X X "q"' in formula, formula
+                    assert '(X (X "q"))' in formula, formula
                 assert not (root / "injected").exists(), "solver command was evaluated"
     stub.unlink()
     result = subprocess.run(["sh", str(out / "compose.sh")], cwd=root,

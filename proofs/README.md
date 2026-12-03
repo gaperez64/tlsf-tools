@@ -154,7 +154,7 @@ High-level expansion and infinite-word Sickert soundness remain unproved.
 | `src/lib/normalize.c:84–138,390–406` | Temporal RULES identities; `SickertRule.equivalence_finite` and `finite_rule_allowed` model the finite-admission projection |
 | `src/lib/normalize.c:1008–1017` | `or_to_impl` and named response/guarded-next identities, valid in both operand orders by disjunction commutativity |
 | `src/lib/normalize.c:1376–1402` | Finite mode propagated to NNF, weak and route-safe rewrites; supported passes compose by `ExactOn.trans` |
-| `src/lib/print_ltlxba.c:214–216,242–249` | Trusted printer correspondence: NODE_X is weak X and NODE_X_STRONG uses X[!] for finite rendering |
+| `src/lib/print_ltlxba.c:232–240` | Trusted printer correspondence: NODE_X is weak X and NODE_X_STRONG uses X[!] for finite rendering |
 
 ## Set deduplication
 
@@ -273,7 +273,7 @@ sources move; historical source hashes do not replace this check.
 | `src/lib/env_witness.c:90–188` | Lasso successor and least/greatest fixed points implement `Sat none`; REQUIRE holds at every reachable position, INITIALLY/ASSUMPTIONS at zero; `environment_sat_iff` in `proofs/TlsfProofs/Pruning.lean:11–27` |
 | `src/lib/env_witness.c:190–229`; `src/lib/env_witness.h:6–7` | Only a completed positive witness check returns SATISFIABLE; `envSat_of_word` in `proofs/TlsfProofs/Pruning.lean:29–31` supplies `EnvSat` for `prune_realizable`; incomplete search keeps D |
 | `src/lib/residual.c:243–348` | `Clustered`, `owner`, `clusters_realizable`; union-find gives disjoint output classes; the finite/output-dependent fallback keeps a single game |
-| `src/lib/print_ltlxba.c:214–249`; `src/lib/nnf.c:25–28,64–66` | `Sat` for `next` and `strongNext`, `next_neg_dual`, `strong_next_neg_dual` |
+| `src/lib/print_ltlxba.c:232–240`; `src/lib/nnf.c:25–28,64–66` | `Sat` for `next` and `strongNext`, `next_neg_dual`, `strong_next_neg_dual` |
 | `src/lib/rewrite.c:86–99`; `src/lib/normalize.c:825–830` | `issue85_weak_next`, `issue85_negation`; finite next must retain its terminal behavior |
 | `src/lib/decompose.c:66–72` | `elim_realizable_inf`, `elim_realizable_fin`, `clusters_realizable` delimit the mathematical basis of exactness |
 

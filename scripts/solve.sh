@@ -127,8 +127,6 @@ for cluster in "$work_dir"/cluster.*.ltl; do
   ins=$(sed -n 's/^c ins=//p' "$cluster")
   outs=$(sed -n 's/^c outs=//p' "$cluster")
   formula="$work_dir/cluster.$id.formula"
-  # Strip compose's metadata only: a line such as "c -> p" is a formula.
-  sed '/^c ins=/d; /^c outs=/d' "$cluster" > "$formula"
   aag="$work_dir/cluster.$id.aag"
 
   if [ -f "$aag" ]; then

@@ -7,6 +7,13 @@ test('norm_bounded_profile_stages', python3,
 test('precedence_110', python3,
   args: [files('check_precedence_110.py'), exe['tlsf2ltl'], exe['tlsf2tlsf']],
   timeout: 60)
+printer_check = [files('check_printer.py'), exe['tlsf2ltl'], exe['tlsf2tlsf']]
+test('printer_roundtrip', python3, args: printer_check + [printer_pairs, meson.global_build_root()],
+  timeout: 180)
+if get_option('printer_corpus') != ''
+  test('printer_corpus', python3, suite: 'corpus', is_parallel: false,
+    args: printer_check + ['--corpus', get_option('printer_corpus')], timeout: 7200)
+endif
 test('case_boundaries_110', python3,
   args: [files('check_case_boundaries_110.py'), exe['tlsf2ltl'], exe['tlsf2tlsf']],
   timeout: 60)

@@ -36,3 +36,5 @@ option(
 )
 option('issue24_corpus', type: 'string', value: '',
        description: 'Offline directory containing the five pinned issue-24 AAG files; enables serial corpus suites')
+option('printer_corpus', type: 'string', value: '',
+       description: 'Offline parent of tlsf-selection-2026 and tlsf-fin-selection-2026 for serial printer round trips')

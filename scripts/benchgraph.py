@@ -390,7 +390,7 @@ def acacia_status_via_tlsf_tools(spec, args):
 
     try:
         formula = subprocess.run(
-            [args.tlsf2ltl, "--format", "ltlxba", spec],
+            [args.tlsf2ltl, "--format", "ltlxba", "--parenthesize", spec],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -451,7 +451,7 @@ def acacia_status(spec, args):
 
 
 def baseline_description(args):
-    return ("`tlsf2tlsf --basic` + `tlsf2ltl --format ltlxba` + "
+    return ("`tlsf2tlsf --basic` + `tlsf2ltl --format ltlxba --parenthesize` + "
             "`acacia-bonsai -F ... -i ... -o ... -s ...`")
 
 
