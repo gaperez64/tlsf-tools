@@ -68,7 +68,7 @@ jobs:
       - name: Verify every library mutant
         if: ${{ !cancelled() }}
         run: python3 test/fuzz/mutants.py build-mutants
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: fuzz-corpora-and-findings

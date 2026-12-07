@@ -29,6 +29,8 @@ Run `meson test -C build-fz-clang --num-processes 1 source_layout fuzz-witness-r
 
 `python3 test/fuzz/mutants.py build-fz-gcc` rebuilds each `mutants.json` mutation in a temporary copy and requires its seed to abort at the recorded check. Logs go to `build-fz-gcc/fuzz-mutants.log`.
 
+Run `python3 test/fuzz/mutants.py --check` from the repository root to verify active mutant records without building.
+
 The weekly/manual fuzz workflow uploads `fuzz-corpora-and-findings`. Extract it, set `target` to `roundtrip`, `alloc` or `dpa` and `input` to a finding, then replay:
 
 ```sh

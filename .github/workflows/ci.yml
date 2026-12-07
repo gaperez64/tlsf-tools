@@ -26,6 +26,8 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
+      - name: Check mutant source lines
+        run: python3 test/fuzz/mutants.py --check
       # Pin clang-format via the PyPI package so the formatting check is
       # reproducible across machines (distro clang-format versions disagree).
       - name: Install clang-format
@@ -69,7 +71,7 @@ jobs:
         run: ninja -C build
       - name: Run regression tests
         run: meson test -C build --print-errorlogs
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: compiler-order-gcc
           path: build/compiler-order/
@@ -162,7 +164,7 @@ jobs:
           PY
           ninja -C build-clang
           meson test -C build-clang --print-errorlogs
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: compiler-order-clang
           path: build-clang/compiler-order/
@@ -206,11 +208,11 @@ jobs:
     runs-on: ubuntu-24.04
     needs: [build-test, build-clang]
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: compiler-order-gcc
           path: gcc
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: compiler-order-clang
           path: clang
