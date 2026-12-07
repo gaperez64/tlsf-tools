@@ -21,20 +21,26 @@ def command(args, build, log):
     subprocess.run(args, cwd=build, stdout=log, stderr=log, check=True)
 
 
-def compile_mutant(record, build, source, entries, links, log):
+def mutant_source(record):
     relative = Path(record["file"])
     if relative.parent != Path("src/lib") or relative.suffix != ".c":
         raise ValueError(f"not a library C source: {relative}")
+    lines = (ROOT / relative).read_text().splitlines(keepends=True)
+    index = record["line"] - 1
+    if "\n" in record["old"] or "\n" in record["new"]:
+        raise ValueError("mutants must change exactly one line")
+    if (not 0 <= index < len(lines) or lines[index] != record["old"] + "\n"
+            or record["old"] == record["new"]):
+        raise ValueError(f"stale/no-op mutant: {record['check']}")
+    return relative, lines, index
+
+
+def compile_mutant(record, build, source, entries, links, log):
+    relative, lines, index = mutant_source(record)
     original = ROOT / relative
     destination = source / relative
     if destination.resolve().is_relative_to(ROOT):
         raise ValueError("refusing to edit the source tree")
-    lines = original.read_text().splitlines(keepends=True)
-    index = record["line"] - 1
-    if "\n" in record["old"] or "\n" in record["new"]:
-        raise ValueError("mutants must change exactly one line")
-    if lines[index] != record["old"] + "\n" or record["old"] == record["new"]:
-        raise ValueError(f"stale/no-op mutant: {record['check']}")
     lines[index] = record["new"] + "\n"
     destination.write_text("".join(lines))
     entry = next(e for e in entries
@@ -67,15 +73,22 @@ def run_seed(executable, seed):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("build", type=Path, help="configured GCC or Clang build")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("build", nargs="?", type=Path, help="configured GCC or Clang build")
+    mode.add_argument("--check", action="store_true", help="validate mutant source lines without building")
     args = parser.parse_args()
-    build = args.build.resolve()
     records = json.loads((ROOT / "test/fuzz/mutants.json").read_text())
     active = [r for r in records if "removed" not in r]
     checks = {c for p in (ROOT / "test/fuzz").glob("*.c")
               for c in re.findall(r"CHECK\((\w+),", p.read_text())}
     if checks != {r["check"] for r in active} or len(active) != len(checks):
         raise ValueError("every active check must have exactly one mutant")
+    if args.check:
+        for record in active:
+            mutant_source(record)
+        print(f"{len(active)} active mutant source lines match")
+        return 0
+    build = args.build.resolve()
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     targets = sorted({r["target"] for r in active})
     with (build / "fuzz-mutants.log").open("w") as log:

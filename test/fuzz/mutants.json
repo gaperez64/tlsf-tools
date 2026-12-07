@@ -11,7 +11,7 @@
   {
     "check": "R2",
     "file": "src/lib/print_tlsf.c",
-    "line": 537,
+    "line": 433,
     "old": "  fprintf(out, \"INFO {\\n\");",
     "new": "  fprintf(out, \"BROKEN {\\n\");",
     "target": "roundtrip",
@@ -20,9 +20,9 @@
   {
     "check": "R3",
     "file": "src/lib/print_tlsf.c",
-    "line": 197,
-    "old": "    fprintf(out, \"%lld\", (long long)n->ival);",
-    "new": "    fprintf(out, \"%lld\", (long long)n->ival + 1);",
+    "line": 161,
+    "old": "        fprintf(out, \"%lld\", (long long)n->ival);",
+    "new": "        fprintf(out, \"%lld\", (long long)n->ival ^ 1LL);",
     "target": "roundtrip",
     "seed": "7f5851fb06f5fb378f99aafaa25bb45b65112792"
   },
@@ -74,7 +74,7 @@
   {
     "check": "A6",
     "file": "src/lib/spec.c",
-    "line": 41,
+    "line": 42,
     "old": "  arena_free(s->arena);",
     "new": "  (void)s->arena;",
     "target": "alloc",
@@ -83,7 +83,7 @@
   {
     "check": "A7",
     "file": "src/lib/conversion.c",
-    "line": 342,
+    "line": 335,
     "old": "  if (!text)",
     "new": "  static unsigned used; if (!text || used++)",
     "target": "alloc",
