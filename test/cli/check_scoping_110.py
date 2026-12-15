@@ -202,6 +202,17 @@ for body in ("alias == label", "use(alias)", "use(bus(1))"):
     pair("enum-resolved-bus", body, "!b[0] && !b[1]",
          "DEFINITIONS { enum E = label: 00 other: 11; alias = b; "
          "bus(ignored) = b; use(x) = x == label; }", "b[2];")
+# §4.4: valuation positions start at the declared lower bound, including '*'.
+enum_defs = "DEFINITIONS { enum E = A: 10 B: *1; }"
+cases.append({"name": "enum-range", "source": spec(
+    "G (x == A)", enum_defs, "x[1..2];").replace("Finite,Mealy", "Mealy"),
+    "output": "G (x_1 && !x_2)\n"})
+pair("enum-parameter-range", "x == A", "x[4] && !x[5]",
+     "PARAMETERS { N = 3; } " + enum_defs, "x[N+1..N+2];")
+pair("enum-range-wildcard", "use(alias)", "x[3]",
+     "DEFINITIONS { enum E = B: *1; alias = x; use(b) = B == b; }", "x[2..3];")
+for signals in ("x[2];", "E x;"):
+    pair("enum-zero-based", "x == A", "x[0] && !x[1]", enum_defs, signals)
 # §4.4 widths: both orders, inequality, parameters, actuals, domain values,
 # and unused/unselected bodies. The diagnostic must name the width failure.
 for body in ("b == label", "label == b", "b != label", "use(b)",

@@ -2020,6 +2020,8 @@ static Node *expand_node_impl(TlsfSpec *spec, const Node *n, const Env *env,
         *ok = false;
         return nullptr;
       }
+      // §4.4: match from the lower bound of the resolved bus.
+      const SignalDecl *sig = resolved_signal(spec, bus->name, env, depth + 1);
       // A label denotes a comma-separated union of valuations.  Within one
       // valuation, '*' leaves that bit unconstrained.
       Node *allowed = nullptr;
@@ -2027,10 +2029,7 @@ static Node *expand_node_impl(TlsfSpec *spec, const Node *n, const Env *env,
       while (*valuation) {
         const char *end = strchr(valuation, ',');
         size_t width = end ? (size_t)(end - valuation) : strlen(valuation);
-        int64_t actual_width;
-        // §4.4, after declaration bounds and function actuals are resolved.
-        if (!bus_width(spec, bus->name, env, &actual_width, depth + 1) ||
-            actual_width != (int64_t)width) {
+        if (!sig || (size_t)sig->bus_hi - sig->bus_lo + 1 != width) {
           fprintf(tlsf_diagnostic_stream(),
                   "expand: typing: enum comparison width mismatch: %s\n",
                   bus->name);
@@ -2041,7 +2040,7 @@ static Node *expand_node_impl(TlsfSpec *spec, const Node *n, const Env *env,
         for (size_t i = 0; i < width; i++) {
           if (valuation[i] == '*')
             continue;
-          Node *elem = bus_elem_node(spec, bus->name, (int64_t)i);
+          Node *elem = bus_elem_node(spec, bus->name, sig->bus_lo + (int64_t)i);
           if (!elem)
             return nullptr;
           Node *term = valuation[i] == '1' ? elem : node_not(a, elem);
